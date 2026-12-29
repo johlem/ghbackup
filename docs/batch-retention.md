@@ -1,4 +1,4 @@
-# Batch backups and retention (v1.3.0)
+# Batch backups and retention
 
 This guide covers multiple repository selection, organization discovery, a JSON batch report, and safe retention. See [the main README](../README.md) for ordinary backups, restore, verification, manifests and prerequisites.
 
@@ -146,3 +146,7 @@ Retention is deliberately conservative. A deletion candidate must:
 Creation timestamps from the manifest, not file modification times, determine age and order. The directory lock `.ghbackup-retention.lock` serializes cooperating managed backup and prune processes; a stale lock after abrupt termination can be removed only when no backup/prune job is using the directory. File identities are checked after verification and immediately before removal to avoid deleting changed/replaced files. ZIP and sidecar deletion is sequential, not a single filesystem transaction.
 
 Use an access-restricted, trusted directory and review a dry run before setting automatic deletion. Retention verifies archive contents against the embedded manifest and recorded Git-check status, not a freshly extracted Git repository or independent signature. A malicious writer with directory access can create self-consistent archives or race external filesystem changes. The locks do not prevent arbitrary external programs from modifying the files. There is no recycle bin or undo; maintain independent copies for disaster recovery.
+
+## Encrypted archives (v1.4)
+
+Batch accepts `--lfs`, `--submodules`, `--metadata` and `--encrypt`. When encrypting, all published `.zip.gpg` archives and optional `.zip.gpg.manifest.json.gpg` sidecars are encrypted using GnuPG. Automatic retention verifies existing archives using the current passphrase; standalone `prune` reads `GHBACKUP_PASSPHRASE` from the environment, without prompting. Unreadable encrypted archives are skipped and preserved. When both plaintext and encrypted archives are eligible for a repository, they share the retention policy. The incremental cache is not encrypted. See [extended backups](extended-backups.md) for full security and restore details.

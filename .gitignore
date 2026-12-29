@@ -15,3 +15,7 @@ dist/
 .ghbackup-cache-*/
 .ghbackup-restore-*/
 *.zip.manifest.json
+
+*.zip.gpg
+*.zip.gpg.manifest.json.gpg
+.ghbackup-decrypt-*/

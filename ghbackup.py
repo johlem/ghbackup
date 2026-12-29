@@ -15,13 +15,15 @@ Usage:
 
 The ZIP contains accessible Git references and their objects, plus the
 default branch working tree (unless --bare is used).
-Git LFS content, submodule repositories and GitHub-specific data
-(issues, PRs, release assets, settings, etc.) are not included.
+Optional Git LFS, recursive default-HEAD submodule mirrors, GitHub metadata
+exports and GnuPG encryption are available; release asset binaries are excluded.
 For private repositories, use SSH or a Git credential manager.
 Requirements: Python 3.8+ and Git. No pip dependencies.
 """
 import argparse
 import hashlib
+import getpass
+import posixpath
 import json
 import os
 import re
@@ -56,7 +58,7 @@ LABELS = {
     "Updating files": "Checkout",
 }
 CHUNK = 1024 * 1024
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 MANIFEST_NAME = "ghbackup-manifest.json"
 MANIFEST_LIMIT = 64 * 1024 * 1024
 HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -149,7 +151,7 @@ def git_env():
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
                 "GIT_NAMESPACE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_CONFIG",
-                "GIT_GRAFT_FILE", "GIT_IMPLICIT_WORK_TREE"):
+                "GIT_GRAFT_FILE", "GIT_IMPLICIT_WORK_TREE", "GHBACKUP_PASSPHRASE"):
         env.pop(key, None)
     return env
 
@@ -685,7 +687,421 @@ def checked_digest(stream, expected):
             raise BackupError("Archive SHA-256 does not match the expected digest")
 
 
-def restore_archive(path, dest, bar, allow_legacy=False, expected=None, check=True):
+def secret_passphrase(confirm=False, no_prompt=False):
+    secret = os.environ.get("GHBACKUP_PASSPHRASE")
+    if secret is None:
+        if no_prompt or not sys.stdin.isatty():
+            raise BackupError("Encryption requires GHBACKUP_PASSPHRASE or an interactive terminal")
+        secret = getpass.getpass("Archive passphrase: ")
+        if confirm and secret != getpass.getpass("Confirm archive passphrase: "):
+            raise BackupError("Passphrases do not match")
+    if not secret or any(c in secret for c in ("\n", "\r", "\x00")):
+        raise BackupError("Passphrase must be nonempty and contain no newline or NUL")
+    return secret
+
+
+def gpg_transform(source, output, passphrase, encrypt):
+    """Use GnuPG's integrity-protected OpenPGP encryption, never custom crypto."""
+    if not shutil.which("gpg"):
+        raise BackupError("GnuPG (gpg) is required for encrypted archives")
+    if os.path.lexists(output):
+        raise BackupError("Encryption/decryption output already exists")
+    # Use a private, isolated home so config, keys and passphrase caching cannot
+    # affect the operation. gpg reads the passphrase only from its private pipe.
+    with tempfile.TemporaryDirectory(prefix="ghbackup-gpg-") as home:
+        env = dict(os.environ)
+        for key in ("GHBACKUP_PASSPHRASE", "GH_TOKEN", "GITHUB_TOKEN"):
+            env.pop(key, None)
+        cmd = ["gpg", "--no-options", "--homedir", home, "--batch", "--no-tty",
+               "--pinentry-mode", "loopback", "--no-symkey-cache", "--passphrase-fd", "0",
+               "--output", str(output)]
+        if encrypt:
+            cmd += ["--cipher-algo", "AES256", "--s2k-mode", "3", "--compress-algo", "none",
+                    "--symmetric"]
+        else:
+            cmd += ["--decrypt"]
+        proc = subprocess.run([*cmd, str(source)], input=(passphrase + "\n").encode("utf-8"),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+        # GnuPG may launch an agent using the temporary homedir; terminate it before cleanup.
+        if shutil.which("gpgconf"):
+            subprocess.run(["gpgconf", "--homedir", home, "--kill", "gpg-agent"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        if proc.returncode:
+            raise BackupError("GnuPG encryption failed" if encrypt else
+                              "GnuPG decryption or integrity verification failed (wrong passphrase or damaged archive)")
+    os.chmod(output, 0o600)
+
+
+def is_encrypted(path):
+    return str(path).lower().endswith(".gpg")
+
+
+def archive_sidecar(path):
+    return Path(str(path) + ".manifest.json" + (".gpg" if is_encrypted(path) else ""))
+
+
+@contextmanager
+def plaintext_file(path, passphrase=None, expected=None, workspace=None):
+    """Decrypt only into a private, short-lived workspace; check ciphertext digest first."""
+    if not is_encrypted(path):
+        with path.open("rb") as stream:
+            checked_digest(stream, expected)
+            yield stream
+        return
+    if passphrase is None:
+        raise BackupError("Encrypted archive requires a passphrase")
+    # Work with a stable, private ciphertext copy to avoid checking a different
+    # file from the one handed to GnuPG. Copy and hash in one pass.
+    with tempfile.TemporaryDirectory(prefix=".ghbackup-decrypt-", dir=workspace) as tmp:
+        ciphertext = Path(tmp) / "ciphertext.gpg"
+        digest = hashlib.sha256()
+        with path.open("rb") as src, ciphertext.open("xb") as dst:
+            for block in iter(lambda: src.read(CHUNK), b""):
+                digest.update(block)
+                dst.write(block)
+        if expected is not None:
+            if not HEX_DIGEST.fullmatch(expected.lower()):
+                raise BackupError("Expected SHA-256 must contain exactly 64 hexadecimal characters")
+            if digest.hexdigest() != expected.lower():
+                raise BackupError("Archive SHA-256 does not match the expected digest")
+        plain = Path(tmp) / "plaintext"
+        gpg_transform(ciphertext, plain, passphrase, False)
+        with plain.open("rb") as stream:
+            yield stream
+
+
+def git_lfs_cmd(gitdir):
+    bare = git_capture(["--git-dir", str(gitdir), "rev-parse", "--is-bare-repository"]) == "true"
+    cmd = ["-C", str(gitdir if bare else gitdir.parent)]
+    env = git_capture([*cmd, "lfs", "env"])
+    media = next((line.split("=", 1)[1] for line in env.splitlines()
+                  if line.startswith("LocalMediaDir=")), None)
+    if not media or Path(media).resolve() != (gitdir / "lfs" / "objects").resolve():
+        raise BackupError("Custom Git LFS storage is not supported; use repository-local storage")
+    return cmd
+
+
+def lfs_inventory(gitdir, bar):
+    """Download all LFS objects reachable from refs and verify content IDs."""
+    cmd = git_lfs_cmd(gitdir)
+    # Do not let a repository-supplied .lfsconfig redirect the download to a
+    # different endpoint. User-controlled Git configuration remains trusted.
+    if git_snapshot(gitdir)["head"]["oid"]:
+        if git_capture([*cmd, "ls-tree", "HEAD", ".lfsconfig"]):
+            raise BackupError("Repository contains .lfsconfig; custom LFS endpoint configuration is not supported")
+    try:
+        info = json.loads(git_capture([*cmd, "lfs", "ls-files", "--all", "--json"]))
+    except (ValueError, UnicodeError) as error:
+        raise BackupError("Git LFS returned an invalid object inventory") from error
+    if not isinstance(info, dict) or "files" not in info or (
+            info["files"] is not None and not isinstance(info["files"], list)):
+        raise BackupError("Unsupported Git LFS inventory (Git LFS 3.x with JSON support required)")
+    objects = {}
+    for item in info["files"] or []:
+        if (not isinstance(item, dict) or item.get("oid_type") != "sha256"
+                or not isinstance(item.get("oid"), str) or not HEX_DIGEST.fullmatch(item["oid"])
+                or type(item.get("size")) is not int or item["size"] < 0):
+            raise BackupError("Invalid Git LFS object inventory")
+        oid, size = item["oid"], item["size"]
+        if oid in objects and objects[oid] != size:
+            raise BackupError("Conflicting Git LFS object sizes")
+        objects[oid] = size
+    if objects:
+        print(f"Downloading {len(objects)} Git LFS objects...", file=sys.stderr)
+        run_git([*cmd, "lfs", "fetch", "--all", "origin"], bar)
+    result = {"objects": objects, "count": len(objects), "bytes": sum(objects.values())}
+    check_lfs_objects(gitdir, result)
+    return result
+
+
+def checkout_lfs_local(gitdir):
+    cmd = git_lfs_cmd(gitdir)
+    # Configure the restored repository only, without installing hooks or
+    # enabling automatic network smudging. Git LFS checkout needs filters.
+    run_git([*cmd, "lfs", "install", "--local", "--skip-repo", "--skip-smudge"])
+    run_git([*cmd, "lfs", "checkout"])
+    listing = json.loads(git_capture([*cmd, "lfs", "ls-files", "--json"]))
+    if not isinstance(listing, dict) or "files" not in listing or (
+            listing["files"] is not None and not isinstance(listing["files"], list)):
+        raise BackupError("Invalid LFS working-tree inventory")
+    for record in listing["files"] or []:
+        path = record.get("name")
+        oid = record.get("oid")
+        size = record.get("size")
+        if not isinstance(path, str) or not isinstance(oid, str) or not HEX_DIGEST.fullmatch(oid):
+            raise BackupError("Invalid LFS working-tree inventory record")
+        target = gitdir.parent.joinpath(*member_parts(path))
+        if (target.is_symlink() or not target.is_file() or target.stat().st_size != size
+                or sha256_file(target) != oid):
+            raise BackupError(f"Git LFS checkout did not materialize: {path}")
+
+
+def check_lfs_objects(gitdir, inventory):
+    if not isinstance(inventory, dict) or not isinstance(inventory.get("objects"), dict):
+        raise BackupError("Invalid LFS manifest inventory")
+    objects = inventory["objects"]
+    if (inventory.get("count") != len(objects) or
+            any(not HEX_DIGEST.fullmatch(oid) or type(size) is not int or size < 0
+                for oid, size in objects.items()) or inventory.get("bytes") != sum(objects.values())):
+        raise BackupError("Invalid LFS manifest totals or object IDs")
+    for oid, size in objects.items():
+        path = gitdir / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
+        if not path.is_file() or path.is_symlink() or path.stat().st_size != size or sha256_file(path) != oid:
+            raise BackupError(f"Git LFS object missing or corrupt: {oid}")
+
+
+def gitlinks(gitdir, commit):
+    raw = git_capture(["--git-dir", str(gitdir), "ls-tree", "-r", "-z", commit])
+    result = {}
+    for line in raw.split("\x00"):
+        if not line:
+            continue
+        meta, path = line.split("\t", 1)
+        mode, kind, oid = meta.split(" ")
+        if mode == "160000":
+            if kind != "commit" or not OBJECT_ID.fullmatch(oid):
+                raise BackupError("Invalid Git submodule reference")
+            parts = member_parts(path)
+            if any(part.casefold() == ".git" for part in parts):
+                raise BackupError("Invalid submodule path")
+            result[path] = oid
+    return result
+
+
+def submodule_sources(gitdir, commit, links):
+    if not links:
+        return {}
+    cmd = ["--git-dir", str(gitdir)]
+    # Read configuration from the pinned Git object, never from a working-tree file.
+    raw = git_capture([*cmd, "config", "-z", "--blob", f"{commit}:.gitmodules",
+                       "--get-regexp", r"^submodule\..*\.path$"], optional=True)
+    found = {}
+    for part in (raw or "").split("\x00"):
+        if not part:
+            continue
+        key, path = part.split("\n", 1)
+        if path not in links:
+            continue
+        if path in found:
+            raise BackupError(f"Duplicate submodule path in .gitmodules: {path}")
+        value = git_capture([*cmd, "config", "--blob", f"{commit}:.gitmodules",
+                             "--get-all", key[:-5] + ".url"], optional=True)
+        if not value or "\n" in value or "\r" in value:
+            raise BackupError(f"Invalid or missing URL for submodule: {path}")
+        found[path] = value
+    if set(found) != set(links):
+        raise BackupError("Gitlinks do not match .gitmodules paths")
+    return found
+
+
+def submodule_url(parent, raw, ssh=False):
+    """Accept only explicit GitHub HTTPS/SSH or relative GitHub URLs."""
+    if raw.startswith(("./", "../")):
+        owner, name, _, clean = parse_repo(parent, False)
+        relative = posixpath.normpath(f"/{owner}/{name}.git/{raw}")
+        raw = ("git@github.com:" if clean.startswith("git@") else
+               "https://github.com/") + relative.lstrip("/")
+    if not raw.startswith(("https://", "git@github.com:", "ssh://git@github.com/")):
+        raise BackupError("Only GitHub HTTPS/SSH submodule URLs and relative GitHub URLs are supported")
+    return parse_repo(raw, ssh)
+
+
+def backup_submodules(gitdir, source, root_commit, bar, lfs=False, ssh=False, check=True):
+    """Mirror recursive gitlinks of the pinned default HEAD only."""
+    result = []
+    if root_commit is None:
+        return result
+    storage = gitdir / "ghbackup-data" / "submodules"
+    storage.mkdir(mode=0o700, parents=True, exist_ok=False)
+    owner, name, _, _ = parse_repo(source, False)
+
+    def visit(parent_git, parent_source, commit, prefix, ancestry):
+        if len(ancestry) > 20:
+            raise BackupError("Submodule recursion exceeds the depth limit (20)")
+        links = gitlinks(parent_git, commit)
+        urls = submodule_sources(parent_git, commit, links)
+        for path, oid in sorted(links.items()):
+            if len(result) >= 500:
+                raise BackupError("Submodule count exceeds the limit (500)")
+            full_path = prefix + "/" + path if prefix else path
+            sub_owner, sub_name, remote, clean = submodule_url(parent_source, urls[path], ssh)
+            key = (f"{sub_owner}/{sub_name}".lower(), oid)
+            if key in ancestry:
+                raise BackupError("Recursive submodule cycle detected")
+            # A unique mirror for every path keeps each pinned HEAD independent.
+            mirror_name = hashlib.sha256(full_path.encode("utf-8", "surrogateescape")).hexdigest() + ".git"
+            mirror = storage / mirror_name
+            print(f"Backing up submodule: {full_path}", file=sys.stderr)
+            clone(remote, clean, mirror, bar, bare=True, check=False)
+            cmd = ["--git-dir", str(mirror)]
+            if git_capture([*cmd, "rev-parse", "--verify", "-q", oid + "^{commit}"], optional=True) != oid:
+                run_git([*cmd, "fetch", "--no-tags", "origin", oid], bar)
+            if git_capture([*cmd, "rev-parse", "--verify", oid + "^{commit}"]) != oid:
+                raise BackupError("Submodule pinned commit missing")
+            pin = f"refs/ghbackup/pinned/{oid}"
+            existing = git_capture([*cmd, "rev-parse", "--verify", "-q", pin], optional=True)
+            if existing is not None and existing != oid:
+                raise BackupError("Reserved submodule pin ref conflicts with a source ref")
+            run_git([*cmd, "update-ref", pin, oid])
+            run_git([*cmd, "update-ref", "--no-deref", "HEAD", oid])
+            if check:
+                run_git([*cmd, "fsck", "--full"])
+            item = {"path": full_path, "parent": prefix, "gitlink": path,
+                    "source": clean, "commit": oid, "mirror": mirror_name}
+            if lfs:
+                item["lfs"] = lfs_inventory(mirror, bar)
+            result.append(item)
+            visit(mirror, clean, oid, full_path, ancestry | {key})
+    visit(gitdir, source, root_commit, "", {(f"{owner}/{name}".lower(), root_commit)})
+    return result
+
+
+def verify_extended_restore(repo, gitdir, manifest, check, checkout_submodules=False, checkout_lfs=False):
+    features = manifest.get("extensions", {}) if manifest else {}
+    if not isinstance(features, dict):
+        raise BackupError("Invalid manifest extensions")
+    if checkout_lfs and "lfs" not in features:
+        raise BackupError("Archive has no LFS object inventory")
+    if checkout_submodules and "submodules" not in features:
+        raise BackupError("Archive has no submodule inventory")
+    if checkout_lfs or checkout_submodules:
+        if manifest["bare"]:
+            raise BackupError("Checkout options need a non-bare backup; bare mirrors are restored with their objects")
+    if "lfs" in features:
+        check_lfs_objects(gitdir, features["lfs"])
+    if checkout_lfs:
+        # checkout uses local object storage only, unlike git lfs pull.
+        checkout_lfs_local(gitdir)
+    if "github_metadata" in features:
+        meta = features["github_metadata"]
+        if (not isinstance(meta, dict) or meta.get("directory") != "ghbackup-data/github"
+                or not isinstance(meta.get("counts"), dict)
+                or set(meta["counts"]) != {"issues", "pull-requests", "releases"}):
+            raise BackupError("Invalid GitHub metadata manifest")
+        for name, count in meta["counts"].items():
+            file = gitdir / "ghbackup-data" / "github" / (name + ".json")
+            try:
+                records = json.loads(file.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError) as error:
+                raise BackupError(f"Invalid restored GitHub metadata: {name}") from error
+            if type(count) is not int or not isinstance(records, list) or len(records) != count:
+                raise BackupError(f"GitHub metadata count mismatch: {name}")
+    items = features.get("submodules", [])
+    if not isinstance(items, list) or len(items) > 500:
+        raise BackupError("Invalid submodule manifest")
+    parents = {"": (gitdir, manifest["head"]["oid"] if manifest else None)}
+    for item in items:
+        if not isinstance(item, dict):
+            raise BackupError("Invalid submodule record")
+        path, parent, link, oid, name = (item.get(k) for k in ("path", "parent", "gitlink", "commit", "mirror"))
+        if (not all(isinstance(v, str) for v in (path, parent, link, oid, name))
+                or not OBJECT_ID.fullmatch(oid) or not re.fullmatch(r"[0-9a-f]{64}\.git", name)
+                or path != (parent + "/" + link if parent else link)
+                or path in parents or parent not in parents):
+            raise BackupError("Invalid submodule manifest path or parent")
+        parts = member_parts(path)
+        if any(part.casefold() == ".git" for part in parts):
+            raise BackupError("Invalid submodule checkout path")
+        parent_git, parent_commit = parents[parent]
+        if not parent_commit or gitlinks(parent_git, parent_commit).get(link) != oid:
+            raise BackupError(f"Submodule pin does not match parent Gitlink: {path}")
+        mirror = gitdir / "ghbackup-data" / "submodules" / name
+        if (not mirror.is_dir() or mirror.is_symlink() or
+                any((mirror / unsafe).exists() for unsafe in
+                    ("commondir", "gitdir", "objects/info/alternates", "objects/info/http-alternates"))):
+            raise BackupError("Invalid or external submodule mirror")
+        cmd = ["--git-dir", str(mirror)]
+        if git_capture([*cmd, "rev-parse", "--verify", "HEAD^{commit}"]) != oid:
+            raise BackupError(f"Submodule mirror HEAD does not match recorded commit: {path}")
+        if check:
+            run_git([*cmd, "fsck", "--full"])
+        if "lfs" in item:
+            check_lfs_objects(mirror, item["lfs"])
+        parents[path] = (mirror, oid)
+        if checkout_submodules:
+            target = repo.joinpath(*parts)
+            # Do not allow previously restored symlinks or existing files to redirect clone.
+            if target.resolve() != repo.resolve().joinpath(*parts):
+                raise BackupError(f"Unsafe submodule checkout destination: {path}")
+            if target.exists():
+                if not target.is_dir() or any(target.iterdir()):
+                    raise BackupError(f"Submodule checkout would overwrite files: {path}")
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            run_git(["clone", "--no-local", "--no-checkout", "--", mirror.resolve().as_uri(), str(target)])
+            clean = parse_repo(item["source"], False)[3]
+            run_git(["-C", str(target), "config", "remote.origin.url", clean])
+            with tempfile.TemporaryDirectory(prefix="hooks-", dir=repo.parent) as hooks:
+                run_git(["-C", str(target), "-c", f"core.hooksPath={hooks}", "checkout", "--detach", oid])
+            if "lfs" in item and item["lfs"]["count"]:
+                shutil.copytree(mirror / "lfs" / "objects", target / ".git" / "lfs" / "objects",
+                                dirs_exist_ok=True)
+                if checkout_lfs:
+                    checkout_lfs_local(target / ".git")
+    if "submodules" in features:
+        for parent, (parent_git, parent_commit) in parents.items():
+            actual_links = gitlinks(parent_git, parent_commit) if parent_commit else {}
+            recorded_links = {r["gitlink"]: r["commit"] for r in items if r["parent"] == parent}
+            if actual_links != recorded_links:
+                raise BackupError(f"Submodule inventory incomplete for {parent or 'root'}")
+
+
+def metadata_api_list(endpoint, params, token):
+    """Paginate only a fixed GitHub API endpoint; no redirects or linked URLs."""
+    result = []
+    for page in range(1, 10001):
+        query = urllib.parse.urlencode({**params, "per_page": 100, "page": page})
+        url = f"https://api.github.com{endpoint}?{query}"
+        items, more = github_api_request(url, token)
+        if more and not items:
+            raise BackupError("GitHub metadata API returned an empty page with a next link")
+        if any(not isinstance(item, dict) for item in items):
+            raise BackupError("Invalid GitHub metadata item")
+        result.extend(items)
+        if not more:
+            return result
+    raise BackupError("GitHub metadata pagination safety limit reached")
+
+
+def metadata_export(gitdir, owner, name):
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    base = f"/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(name, safe='')}"
+    storage = gitdir / "ghbackup-data" / "github"
+    storage.mkdir(mode=0o700, parents=True, exist_ok=False)
+    params = {"state": "all", "sort": "created", "direction": "asc"}
+    print("Exporting GitHub issues, pull requests and releases...", file=sys.stderr)
+    issues = [i for i in metadata_api_list(base + "/issues", params, token) if "pull_request" not in i]
+    pulls = metadata_api_list(base + "/pulls", params, token)
+    releases = metadata_api_list(base + "/releases", {}, token)
+
+    def id_field(item, field):
+        value = item.get(field)
+        if type(value) is not int or value < 1:
+            raise BackupError(f"Invalid GitHub metadata {field}")
+        return value
+
+    for issue in issues:
+        number = id_field(issue, "number")
+        issue["ghbackup_comments"] = metadata_api_list(f"{base}/issues/{number}/comments", {}, token)
+    for pull in pulls:
+        number = id_field(pull, "number")
+        pull["ghbackup_comments"] = metadata_api_list(f"{base}/issues/{number}/comments", {}, token)
+        pull["ghbackup_reviews"] = metadata_api_list(f"{base}/pulls/{number}/reviews", {}, token)
+        pull["ghbackup_review_comments"] = metadata_api_list(f"{base}/pulls/{number}/comments", {}, token)
+    for release in releases:
+        number = id_field(release, "id")
+        release["ghbackup_assets"] = metadata_api_list(f"{base}/releases/{number}/assets", {}, token)
+    counts = {}
+    for filename, records in (("issues", issues), ("pull-requests", pulls), ("releases", releases)):
+        (storage / (filename + ".json")).write_text(json.dumps(records, ensure_ascii=True, indent=2) + "\n",
+                                                    encoding="utf-8")
+        counts[filename] = len(records)
+    return {"directory": "ghbackup-data/github", "counts": counts,
+            "exported_utc": datetime.now(timezone.utc).isoformat()}
+
+
+def restore_archive(path, dest, bar, allow_legacy=False, expected=None, check=True,
+                    passphrase=None, checkout_submodules=False, checkout_lfs=False):
     """Restore a trusted archive, staging and verifying before reserving the destination."""
     if os.path.lexists(dest):
         raise BackupError(f"{dest} already exists; refusing to overwrite")
@@ -694,8 +1110,7 @@ def restore_archive(path, dest, bar, allow_legacy=False, expected=None, check=Tr
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".ghbackup-restore-", dir=dest.parent) as tmp:
         stage = Path(tmp)
-        with path.open("rb") as src:
-            checked_digest(src, expected)
+        with plaintext_file(path, passphrase, expected, workspace=stage) as src:
             with zipfile.ZipFile(src) as archive:
                 root, bare, manifest = inspect_archive(archive, bar, allow_legacy, stage)
         repo = stage / root
@@ -708,6 +1123,7 @@ def restore_archive(path, dest, bar, allow_legacy=False, expected=None, check=Tr
             actual = git_snapshot(gitdir)
             if actual["head"] != manifest["head"] or actual["refs"] != manifest["refs"]:
                 raise BackupError("Restored Git refs or HEAD do not match manifest")
+        verify_extended_restore(repo, gitdir, manifest, check, checkout_submodules, checkout_lfs)
         # Reserve a new wrapper directory atomically; never replace an existing one.
         try:
             dest.mkdir(mode=0o700)
@@ -727,23 +1143,25 @@ def archive_command(command, argv):
     if command == "restore":
         parser.add_argument("destination", help="new directory in which to restore the repository")
         parser.add_argument("--skip-git-check", action="store_true", help="skip restored git fsck")
+        parser.add_argument("--checkout-submodules", action="store_true", help="populate pinned submodule working trees offline")
+        parser.add_argument("--checkout-lfs", action="store_true", help="hydrate checked-out LFS files from stored objects offline")
     if command != "manifest":
         parser.add_argument("--allow-legacy", action="store_true", help="accept earlier ZIPs without a manifest")
     parser.add_argument("--sha256", metavar="DIGEST", help="require the expected archive SHA-256")
     parser.add_argument("--quiet", action="store_true", help="hide progress bars")
     args = parser.parse_args(argv)
     path = Path(args.archive).expanduser().absolute()
+    passphrase = secret_passphrase() if is_encrypted(path) else None
     bar = Bar(enabled=not args.quiet)
     try:
         if command == "restore":
             dest = Path(args.destination).expanduser().absolute()
             restored = restore_archive(path, dest, bar, args.allow_legacy, args.sha256,
-                                       not args.skip_git_check)
+                                       not args.skip_git_check, passphrase, args.checkout_submodules, args.checkout_lfs)
             print(f"Restore complete: {restored}", file=sys.stderr)
             print(restored)
         else:
-            with path.open("rb") as src:
-                checked_digest(src, args.sha256)
+            with plaintext_file(path, passphrase, args.sha256) as src:
                 with zipfile.ZipFile(src) as archive:
                     root, bare, manifest = inspect_archive(archive, bar, getattr(args, "allow_legacy", False))
             if command == "manifest":
@@ -797,21 +1215,25 @@ def add_backup_options(parser):
     parser.add_argument("--incremental", action="store_true", help="reuse a persistent mirror for network-efficient backups")
     parser.add_argument("--cache-dir", help="mirror cache directory")
     parser.add_argument("--manifest-sidecar", action="store_true", help="write JSON manifest with final ZIP SHA-256 and size")
+    parser.add_argument("--lfs", action="store_true", help="fetch and verify reachable Git LFS binary objects")
+    parser.add_argument("--submodules", action="store_true", help="back up recursive submodules pinned by default HEAD")
+    parser.add_argument("--metadata", action="store_true", help="export GitHub issues, pull requests and release metadata")
+    parser.add_argument("--encrypt", action="store_true", help="encrypt the ZIP using GnuPG AES-256")
     add_retention_options(parser)
     parser.add_argument("--version", action="version", version=f"ghbackup {VERSION}")
 
 
 AUTO_NAME = re.compile(r"(?P<owner>[A-Za-z0-9][A-Za-z0-9-]*)_(?P<repo>[A-Za-z0-9._-]+)_"
-                       r"(?P<stamp>\d{4}-\d{2}-\d{2}_\d{6}Z)(?:-\d{3,})?\.zip\Z")
+                       r"(?P<stamp>\d{4}-\d{2}-\d{2}_\d{6}Z)(?:-\d{3,})?\.zip(?:\.gpg)?\Z")
 
 
-def generated_target(directory, owner, name):
+def generated_target(directory, owner, name, encrypt=False):
     """Choose a fresh managed filename; callers hold the directory lock."""
     prefix = f"{owner}_{name}_{datetime.now(timezone.utc):%Y-%m-%d_%H%M%S}Z"
     i = 0
     while True:
-        target = directory / (prefix + (f"-{i:03d}" if i else "") + ".zip")
-        if not os.path.lexists(target) and not os.path.lexists(Path(str(target) + ".manifest.json")):
+        target = directory / (prefix + (f"-{i:03d}" if i else "") + (".zip.gpg" if encrypt else ".zip"))
+        if not os.path.lexists(target) and not os.path.lexists(archive_sidecar(target)):
             return target
         i += 1
 
@@ -823,10 +1245,10 @@ def file_identity(path):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def retained_candidate(path, match, now):
+def retained_candidate(path, match, now, passphrase=None):
     """Return a verified managed record; never consider arbitrary ZIPs deletable."""
     identity = file_identity(path)
-    with path.open("rb") as stream, zipfile.ZipFile(stream) as archive:
+    with plaintext_file(path, passphrase) as stream, zipfile.ZipFile(stream) as archive:
         manifest = read_manifest(archive, False)
         if (manifest.get("retention_managed") is not True
                 or manifest.get("managed_filename") != path.name):
@@ -848,14 +1270,17 @@ def retained_candidate(path, match, now):
         inspect_archive(archive, Bar(enabled=False))
     if file_identity(path) != identity:
         raise BackupError("archive changed during verification")
-    sidecar = Path(str(path) + ".manifest.json")
+    sidecar = archive_sidecar(path)
     side_identity = None
     if os.path.lexists(sidecar):
         side_identity = file_identity(sidecar)
-        if side_identity[2] > MANIFEST_LIMIT + 4096:
+        if side_identity[2] > MANIFEST_LIMIT + 65536:
             raise BackupError("sidecar too large")
-        with sidecar.open("r", encoding="utf-8") as src:
-            metadata = json.load(src, object_pairs_hook=unique_json)
+        with plaintext_file(sidecar, passphrase) as src:
+            payload = src.read(MANIFEST_LIMIT + 4097)
+            if len(payload) > MANIFEST_LIMIT + 4096:
+                raise BackupError("sidecar too large")
+            metadata = json.loads(payload, object_pairs_hook=unique_json)
         if not isinstance(metadata, dict):
             raise BackupError("invalid sidecar")
         final = metadata.pop("archive", None)
@@ -871,7 +1296,7 @@ def retained_candidate(path, match, now):
             "created": created.astimezone(timezone.utc)}
 
 
-def retention_plan(directory, keep, days, repo_filter=None, *, now=None, current=None):
+def retention_plan(directory, keep, days, repo_filter=None, *, now=None, current=None, passphrase=None):
     """Only verified, explicitly managed snapshots become deletion candidates."""
     now = now or datetime.now(timezone.utc)
     groups = {}
@@ -884,7 +1309,7 @@ def retention_plan(directory, keep, days, repo_filter=None, *, now=None, current
         if repo_filter and slug != repo_filter:
             continue
         try:
-            candidate = retained_candidate(path, match, now)
+            candidate = retained_candidate(path, match, now, passphrase)
         except (BackupError, OSError, ValueError, UnicodeError, zipfile.BadZipFile,
                 RuntimeError, NotImplementedError, OverflowError) as error:
             skipped.append({"path": str(path), "reason": str(error)})
@@ -909,9 +1334,9 @@ def retention_plan(directory, keep, days, repo_filter=None, *, now=None, current
     return kept, remove, skipped
 
 
-def execute_retention(directory, keep, days, apply, repo_filter=None, current=None, now=None):
+def execute_retention(directory, keep, days, apply, repo_filter=None, current=None, now=None, passphrase=None):
     kept, remove, skipped = retention_plan(directory, keep, days, repo_filter,
-                                           now=now, current=current)
+                                           now=now, current=current, passphrase=passphrase)
     report = {
         "directory": str(directory), "applied": apply, "keep": keep,
         "retention_days": days, "kept": [str(r["path"]) for r in kept],
@@ -997,7 +1422,7 @@ def prune_command(argv):
         try:
             with cache_lock(folder / ".ghbackup-retention.lock", "Backup directory"):
                 report = execute_retention(folder, args.keep, args.retention_days,
-                                           args.apply, repo_filter)
+                                           args.apply, repo_filter, passphrase=(secret_passphrase(no_prompt=True) if os.environ.get("GHBACKUP_PASSPHRASE") else None))
         except (BackupError, OSError) as error:
             report = {"directory": str(folder), "applied": args.apply, "keep": args.keep,
                       "retention_days": args.retention_days, "kept": [], "candidates": [],
@@ -1019,6 +1444,10 @@ def api_page(org, page, token):
     query = urllib.parse.urlencode({"type": "all", "sort": "full_name",
                                    "direction": "asc", "per_page": 100, "page": page})
     url = f"https://api.github.com/orgs/{urllib.parse.quote(org, safe='')}/repos?{query}"
+    return github_api_request(url, token)
+
+
+def github_api_request(url, token):
     headers = {"Accept": "application/vnd.github+json",
                "X-GitHub-Api-Version": "2022-11-28",
                "User-Agent": f"ghbackup/{VERSION}"}
@@ -1034,10 +1463,10 @@ def api_page(org, page, token):
             items = json.loads(payload)
             link = response.headers.get("Link", "")
     except urllib.error.HTTPError as error:
-        raise BackupError(f"GitHub organization listing failed (HTTP {error.code}); "
+        raise BackupError(f"GitHub API listing failed (HTTP {error.code}); "
                           "check access, organization name and API rate limits") from None
     except (urllib.error.URLError, TimeoutError, ValueError, UnicodeError):
-        raise BackupError("GitHub organization listing failed (network or invalid response)") from None
+        raise BackupError("GitHub API listing failed (network or invalid response)") from None
     if not isinstance(items, list):
         raise BackupError("Unexpected GitHub repository listing response")
     # Use the existence of the next link but construct the next page ourselves:
@@ -1161,7 +1590,7 @@ def create_backup(parsed, target, args, generated):
     owner, name, source, clean = parsed
     if os.path.lexists(target):
         raise BackupError(f"{target} already exists; refusing to overwrite")
-    sidecar = Path(str(target) + ".manifest.json")
+    sidecar = archive_sidecar(target)
     if args.manifest_sidecar and os.path.lexists(sidecar):
         raise BackupError(f"{sidecar} already exists; refusing to overwrite")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1197,9 +1626,33 @@ def create_backup(parsed, target, args, generated):
                 "retention_managed": generated, "managed_filename": target.name if generated else None,
                 **git_snapshot(gitdir),
             }
+            extensions = {}
+            if args.lfs:
+                extensions["lfs"] = lfs_inventory(gitdir, bar)
+            if args.submodules:
+                extensions["submodules"] = backup_submodules(gitdir, clean, manifest["head"]["oid"], bar,
+                                                             args.lfs, args.ssh, not args.skip_git_check)
+            if args.metadata:
+                extensions["github_metadata"] = metadata_export(gitdir, owner, name)
+            if extensions:
+                manifest["extensions"] = extensions
+            if args.encrypt:
+                manifest["encrypted"] = "openpgp-aes256"
             make_zip(workdir, partial, bar, store=args.store, manifest=manifest)
             with zipfile.ZipFile(partial) as archive:
                 inspect_archive(archive, bar)
+            if args.encrypt:
+                cipher = Path(tmp) / "partial.gpg"
+                gpg_transform(partial, cipher, args._passphrase, True)
+                # Round-trip verify encryption before publication.
+                with plaintext_file(cipher, args._passphrase, workspace=tmp) as stream:
+                    digest_plain = hashlib.sha256()
+                    for block in iter(lambda: stream.read(CHUNK), b""):
+                        digest_plain.update(block)
+                    if digest_plain.hexdigest() != sha256_file(partial):
+                        raise BackupError("Encryption round-trip did not reproduce the verified ZIP")
+                partial.unlink()
+                partial = cipher
             digest = sha256_file(partial) if args.sha256 or args.manifest_sidecar else None
             if args.manifest_sidecar:
                 metadata = dict(manifest, archive={"filename": target.name,
@@ -1208,6 +1661,11 @@ def create_backup(parsed, target, args, generated):
                 partial_manifest = Path(tmp) / "manifest.json.tmp"
                 partial_manifest.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n",
                                             encoding="utf-8")
+                if args.encrypt:
+                    encrypted_manifest = Path(tmp) / "manifest.gpg"
+                    gpg_transform(partial_manifest, encrypted_manifest, args._passphrase, True)
+                    partial_manifest.unlink()
+                    partial_manifest = encrypted_manifest
             publish(partial, target)
             if args.manifest_sidecar:
                 try:
@@ -1228,7 +1686,14 @@ def create_backup(parsed, target, args, generated):
 def run_backup(parsed, dest, args, force_directory=False):
     owner, name, _, _ = parsed
     target = Path(os.path.abspath(os.path.expanduser(dest)))
-    generated = force_directory or target.is_dir() or target.suffix.lower() != ".zip"
+    if not force_directory and not target.is_dir() and is_encrypted(target) and not args.encrypt:
+        raise BackupError("An explicit .gpg filename requires --encrypt")
+    explicit = target.name.lower().endswith((".zip", ".zip.gpg"))
+    generated = force_directory or target.is_dir() or not explicit
+    if args.encrypt and not generated and not is_encrypted(target):
+        target = Path(str(target) + ".gpg")
+    if args.encrypt and not getattr(args, "_passphrase", None):
+        args._passphrase = secret_passphrase(confirm=True, no_prompt=args.no_prompt)
     policy = args.keep is not None or args.retention_days is not None
     if policy and not generated:
         raise BackupError("Automatic retention requires a destination directory, not an explicit ZIP filename")
@@ -1239,14 +1704,14 @@ def run_backup(parsed, dest, args, force_directory=False):
         lock = nullcontext()
     with lock:
         if generated:
-            target = generated_target(target, owner, name)
+            target = generated_target(target, owner, name, args.encrypt)
         create_backup(parsed, target, args, generated)
         report = None
         if policy:
             try:
                 report = execute_retention(target.parent, args.keep, args.retention_days,
                                            not args.retention_dry_run,
-                                           f"{owner}/{name}".lower(), current=target)
+                                           f"{owner}/{name}".lower(), current=target, passphrase=getattr(args, "_passphrase", None))
             except (BackupError, OSError) as error:
                 report = {"directory": str(target.parent), "applied": not args.retention_dry_run,
                           "kept": [], "candidates": [], "skipped": [], "deleted": [],
@@ -1268,7 +1733,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Back up accessible Git references and objects to a ZIP.",
         epilog=("Other commands: batch, prune, restore, verify, manifest (each supports --help). "
-                "LFS content, submodules and non-Git GitHub data are excluded."),
+                "Optional LFS, submodule and GitHub metadata backups and archive encryption are available."),
     )
     parser.add_argument("repo", nargs="?", help="owner/repository or GitHub URL")
     parser.add_argument("dest", nargs="?", help="destination directory or .zip filename")

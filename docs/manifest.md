@@ -6,7 +6,7 @@ Retrieve it with `python3 ghbackup.py manifest archive.zip` (the command first v
 
 ## Fields
 
-The schema remains version 1. Version 1.3 adds optional retention management fields; v1.2 manifests without these fields still verify and restore but never become automated retention candidates.
+The schema remains version 1. Version 1.4 adds optional extension and encryption fields; older manifests remain readable. Version 1.3 adds optional retention management fields; v1.2 manifests without these fields still verify and restore but never become automated retention candidates.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -27,6 +27,8 @@ The schema remains version 1. Version 1.3 adds optional retention management fie
 | `head` | object | `ref`: symbolic HEAD ref (or null); `oid`: HEAD commit ID (or null for empty/unresolved HEAD). |
 | `refs` | object | Mapping from full Git reference name to object ID (40 or 64 lowercase hex characters); annotated tags record the tag object's ID. |
 | `files` | object | Mapping from archive member path to a file/symlink integrity record; directories and the manifest itself are excluded. |
+| `extensions` | object (v1.4+) | Optional LFS inventories, recursive pinned submodule records and GitHub metadata export descriptors. |
+| `encrypted` | string (v1.4+) | `openpgp-aes256` for encrypted archives (field is inside the encrypted ZIP). |
 | `file_count` | integer | Number of file/symlink records. |
 | `uncompressed_bytes` | integer | Sum of the file/symlink record sizes; excludes manifest metadata and directories. |
 
@@ -75,6 +77,15 @@ Illustrative excerpt (values are fictitious; the complete inventory is omitted):
 }
 ```
 
+## Optional extension fields (v1.4)
+
+- `extensions.lfs`: `objects` maps SHA-256 OID strings to byte sizes; `count` and `bytes` are aggregate values. Objects live in repository-local LFS storage.
+- `extensions.submodules`: ordered parent-first array of records: `path` (relative to root), `parent` (empty for root), `gitlink` (relative to parent), `source` (canonical GitHub URL), `commit` (pinned Git object ID), `mirror` (SHA-256 of path plus `.git`), and optional `lfs` inventory. Mirrors reside in `ghbackup-data/submodules` within the root Git metadata directory.
+- `extensions.github_metadata`: `directory` (`ghbackup-data/github`), `counts` for `issues`, `pull-requests` and `releases`, and `exported_utc` timestamp.
+- `encrypted`: `openpgp-aes256` only for encrypted output. All embedded metadata and hashes are themselves within the encrypted archive.
+
+See [extended backups](extended-backups.md).
+
 ## External manifest sidecar
 
 With `--manifest-sidecar`, ghbackup writes `archive.zip.manifest.json`, which copies the entire embedded manifest and adds an `archive` object:
@@ -85,7 +96,7 @@ With `--manifest-sidecar`, ghbackup writes `archive.zip.manifest.json`, which co
 | `archive.size` | integer | Final ZIP size in bytes. |
 | `archive.sha256` | string | SHA-256 of every byte of the final ZIP. |
 
-The full archive digest cannot be embedded inside the same ZIP because adding it would change the ZIP's bytes and digest. The sidecar is not required for restore. It is published separately, so a failed sidecar write can leave a valid ZIP (the CLI reports that explicitly).
+The full archive digest cannot be embedded inside the same ZIP because adding it would change the ZIP's bytes and digest. For encrypted archives, the separately encrypted sidecar is named `.zip.gpg.manifest.json.gpg` and its archive digest covers the ciphertext. Use GnuPG or the built-in manifest command to inspect metadata securely. The sidecar is not required for restore. It is published separately, so a failed sidecar write can leave a valid ZIP (the CLI reports that explicitly).
 
 Example of getting the expected ZIP hash from a sidecar:
 

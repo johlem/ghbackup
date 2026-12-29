@@ -6,10 +6,10 @@
 
 ![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/pip%20dependencies-none-22a06b)
-![Version](https://img.shields.io/badge/version-1.3.0-5865f2)
+![Version](https://img.shields.io/badge/version-1.4.0-5865f2)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
-[Quick start](#quick-start) · [Incremental backups](#incremental-backups) · [Batch backups](#batch-backups) · [Retention](#retention-policies) · [Restore](#restore-a-backup) · [Manifests](#backup-manifests) · [CLI reference](#command-line-reference)
+[Quick start](#quick-start) · [Incremental backups](#incremental-backups) · [Batch backups](#batch-backups) · [Retention](#retention-policies) · [Extended backups](#extended-backups) · [Restore](#restore-a-backup) · [Manifests](#backup-manifests) · [CLI reference](#command-line-reference)
 
 </div>
 
@@ -33,6 +33,7 @@
 - Dedicated `verify`, `manifest` and `restore` commands, with CRC and manifest checks.
 - Staged restore with traversal, duplicate-path, symlink and overwrite protections; restored Git integrity checks.
 - ZIP64, executable bits and supported symbolic link metadata.
+- Optional Git LFS binary objects, recursive pinned submodule mirrors, GitHub issue/PR/release metadata, and GnuPG AES-256 archive encryption.
 - Temporary workspace on the output filesystem, no-clobber publication, English progress and error messages.
 
 ## Requirements
@@ -43,7 +44,7 @@
 - Enough disk space for the clone, optional checkout, temporary ZIP and persistent mirror (if incremental).
 - A destination filesystem supporting **hard links** for backup publication (typical ext4/APFS/NTFS volumes; FAT/exFAT are not supported for final ZIP publication).
 
-No pip packages need to be installed. The offline CI suite has passed on Linux, macOS and Windows. Filesystem semantics can differ; POSIX-only symlink and permission tests are skipped on Windows, and live GitHub authentication and removable filesystems have not been validated.
+No pip packages need to be installed. Optional features require Git LFS 3.x (for `--lfs`) or GnuPG 2.2+ with working agent IPC (for `--encrypt`). The offline CI suite has passed on Linux, macOS and Windows. Filesystem semantics can differ; POSIX-only symlink and permission tests are skipped on Windows, and live GitHub authentication and removable filesystems have not been validated.
 
 ## Quick start
 
@@ -177,6 +178,28 @@ python3 ghbackup.py prune ~/backups --batch --retention-days 30
 
 Only automatically named v1.3+ archives explicitly marked as managed, whose manifest and ZIP contents verify and whose recorded Git check passed, are eligible. Earlier versions, explicit filenames, symlinks, corrupt files and mismatched sidecars are not deleted or counted toward policy limits. A matching sidecar is deleted alongside its ZIP. Retention is local, permanent deletion — review a dry run first. See the [retention safety rules](docs/batch-retention.md#5-retention-safeguards).
 
+## Extended backups
+
+Opt in to additional Git and GitHub content:
+
+```bash
+python3 ghbackup.py owner/repository ~/backups \
+  --incremental --lfs --submodules --metadata \
+  --encrypt --manifest-sidecar
+```
+
+- **LFS:** fetch all reachable binary objects and verify content IDs; restore a non-bare working tree with `--checkout-lfs`.
+- **Submodules:** archive standalone recursive mirrors at the exact gitlinks recorded by default HEAD. Restore non-bare pinned working trees offline using `--checkout-submodules`. Historical gitlinks from other refs are not recursively captured.
+- **Metadata:** paginated exports of API-visible issues, comments, pull requests, conversations, reviews, review comments, releases and release asset metadata into JSON. Release binaries and automatic GitHub reimport are not included.
+- **Encryption:** GnuPG AES-256 symmetric OpenPGP output `.zip.gpg` with an encrypted optional sidecar. Prompt securely for a passphrase or provide `GHBACKUP_PASSPHRASE` via a trusted secret environment. Restore, verify and manifest commands accept encrypted archives.
+
+```bash
+python3 ghbackup.py restore project.zip.gpg ./restored \
+  --checkout-submodules --checkout-lfs
+```
+
+See the [complete extended backup guide](docs/extended-backups.md) for requirements, authentication, archive layout, retention, safe restoration and limitations.
+
 ## Backup manifests
 
 Every new archive contains `ghbackup-manifest.json` at its top level, beside the repository directory. It records:
@@ -184,6 +207,7 @@ Every new archive contains `ghbackup-manifest.json` at its top level, beside the
 - Schema version, tool version, sanitized source, repository name, UTC timestamps and mode.
 - Whether an incremental mirror was reused and whether Git checks ran.
 - Retention management marker and exact managed filename (v1.3+).
+- Optional LFS object inventories, recursive submodule pins, GitHub metadata export counts and encryption marker (v1.4+).
 - HEAD ref and commit, plus all mirrored ref names and object IDs.
 - The complete file/symlink inventory, uncompressed sizes, modes, per-entry SHA-256 checksums, and aggregate counts.
 
@@ -201,7 +225,7 @@ python3 ghbackup.py owner/repository ~/backups/project.zip \
 # Outputs project.zip and project.zip.manifest.json
 ```
 
-The embedded manifest cannot contain the final archive hash without a circular dependency. The optional sidecar contains the full embedded manifest plus an `archive` object with the filename, exact byte size and final SHA-256; keep it separately from the ZIP when possible. The `--sha256` option prints the digest on stderr. No sidecar is generated unless requested.
+The embedded manifest cannot contain the final archive hash without a circular dependency. The optional sidecar contains the full embedded manifest plus an `archive` object with the filename, exact byte size and final SHA-256; keep it separately from the ZIP when possible. The `--sha256` option prints the digest on stderr. No sidecar is generated unless requested. For `--encrypt` the sidecar is also encrypted (`.zip.gpg.manifest.json.gpg`) and the whole-archive checksum refers to the ciphertext.
 
 The ZIP and optional sidecar are individually published without overwriting existing files. They are **not a single atomic transaction**. If the ZIP succeeds but the sidecar cannot be published, the script returns an error identifying the already-created ZIP. The embedded manifest is still available.
 
@@ -288,7 +312,7 @@ Legacy ZIPs still undergo CRC, structural and Git integrity checks, but no manif
 
 ```text
 ghbackup.py [backup] [repo] [dest] [options]
-ghbackup.py restore ARCHIVE DESTINATION [--sha256 DIGEST] [--allow-legacy] [--skip-git-check] [--quiet]
+ghbackup.py restore ARCHIVE DESTINATION [--sha256 DIGEST] [--allow-legacy] [--skip-git-check] [--checkout-submodules] [--checkout-lfs] [--quiet]
 ghbackup.py verify ARCHIVE [--sha256 DIGEST] [--allow-legacy] [--quiet]
 ghbackup.py manifest ARCHIVE [--sha256 DIGEST] [--quiet]
 ghbackup.py batch DESTINATION [--repo REPO | --repo-file FILE | --organization ORG] [backup options]
@@ -307,6 +331,10 @@ ghbackup.py prune DIRECTORY [--keep N] [--retention-days DAYS] [--repo REPO] [--
 | `--keep N` | After successful managed backup, retain latest N eligible snapshots per repository. |
 | `--retention-days DAYS` | After successful managed backup, expire eligible archives older than DAYS, protecting the newest. |
 | `--retention-dry-run` | Preview automatic retention; still create the backup. |
+| `--lfs` | Fetch and verify reachable Git LFS binary objects. Requires Git LFS. |
+| `--submodules` | Mirror recursive submodules pinned by the default HEAD. |
+| `--metadata` | Export GitHub issues, PR and releases JSON metadata. |
+| `--encrypt` | Encrypt the verified ZIP and optional sidecar using GnuPG AES-256. |
 | `--ssh` | Force SSH authentication. |
 | `--bare` | Archive only the bare Git mirror, without a working tree. |
 | `--store` | Create ZIP without compression. |
@@ -352,6 +380,8 @@ Prune requires at least one positively valued policy. Count and age rules use OR
 | `--sha256 DIGEST` | All three | Require a specific 64-character hexadecimal ZIP digest. |
 | `--allow-legacy` | restore, verify | Accept v1.1 ZIPs without a manifest, with reduced assurance. |
 | `--skip-git-check` | restore | Skip restored `git fsck`; manifest/content and ref comparisons still run. |
+| `--checkout-submodules` | restore | Populate stored pinned submodule working trees offline (non-bare only). |
+| `--checkout-lfs` | restore | Hydrate checked-out LFS pointer files from archived objects (non-bare only). |
 | `--quiet` | All three | Hide progress bars. |
 | `--help` | All three | Command-specific usage. |
 
@@ -364,12 +394,13 @@ Prune requires at least one positively valued policy. Count and age rules use OR
 | Default-branch files (when HEAD resolves to a commit) | ✓ | — |
 | Embedded JSON manifest | ✓ | ✓ |
 | Git LFS pointer files in Git history | ✓ | ✓ |
-| Git LFS binary objects | — | — |
-| Contents of submodule repositories | — | — |
-| Issues, PR discussions, release assets, Actions artifacts, settings, wikis | — | — |
+| Git LFS binary objects | With `--lfs` | With `--lfs` |
+| Recursive pinned default-HEAD submodule mirrors | With `--submodules` | With `--submodules` |
+| Issues, PR discussions/reviews, release and asset metadata | With `--metadata` | With `--metadata` |
+| Release asset binaries, Actions artifacts, settings, wikis | — | — |
 | Unpushed local work or server-hidden/deleted refs | — | — |
 
-This is a **Git backup**, not a complete export of the GitHub platform. The code intentionally skips LFS smudge downloads. Empty repositories or unavailable default HEADs can produce backups without a checked-out working tree.
+This is a **Git backup with optional extensions**, not a complete export of the GitHub platform. The code intentionally skips automatic LFS smudge downloads. Empty repositories or unavailable default HEADs can produce backups without a checked-out working tree.
 
 ## Private repositories and security
 
@@ -377,17 +408,18 @@ Authenticate outside the program using a Git credential helper or an SSH key wit
 
 For unattended SSH, configure a trusted known-host entry and appropriate SSH agent or batch-mode configuration. For HTTPS, ensure the credential helper works without terminal prompts.
 
-Archives, manifests and mirror caches may contain secrets or confidential files committed anywhere in history. ZIPs and sidecars are assigned mode `0600` prior to publication on POSIX; Windows ACLs and network-share permissions are not managed by the script. Store backups in an access-restricted location. Archives are **not encrypted** and manifests are **not digitally signed**.
+Archives, manifests and mirror caches may contain secrets or confidential files committed anywhere in history. ZIPs and sidecars are assigned mode `0600` prior to publication on POSIX; Windows ACLs and network-share permissions are not managed by the script. Store backups in an access-restricted location. Archives are unencrypted unless `--encrypt` is specified; manifests are **not digitally signed**. Encryption protects the published archive and optional sidecar, not temporary plaintext copies or persistent mirror caches.
 
 ## How backup works
 
 1. Validate source and destination; create a temporary workspace.
 2. Clone a remote mirror, or lock and refresh the persistent mirror followed by an independent local clone.
 3. Validate Git objects with `git fsck --full` unless explicitly skipped.
-4. Optionally convert the mirror into a regular repository and check out the default branch.
+4. Optionally convert the mirror into a regular repository and check out the default branch; capture requested LFS, submodule and GitHub metadata extensions.
 5. Collect Git refs and HEAD; write ZIP64-compatible contents and embedded manifest, hashing file data as it streams.
 6. Read ZIP entries back, verify CRCs and manifest SHA-256 hashes; optionally compute whole-archive digest and prepare sidecar.
-7. Atomically publish the archive via a hard link with no overwrite; optionally publish sidecar; remove temporary workspace.
+7. If requested, encrypt and round-trip verify the archive with GnuPG; encrypt the sidecar as well.
+8. Atomically publish the archive via a hard link with no overwrite; optionally publish sidecar; remove temporary workspace.
 
 ## Automation
 
@@ -431,7 +463,9 @@ No real repository backup, retention operation on user files or GitHub API token
 | Publication impossible | Check free space, permissions and hard-link support. |
 | ZIP published but sidecar failed | Keep the valid ZIP; extract its manifest with `manifest` and calculate the ZIP hash separately. |
 | No checked-out files | Check whether origin is empty, HEAD is unresolved or `--bare` was used. |
-| LFS files contain pointer text | Expected; LFS binary objects need a separate backup. |
+| LFS files contain pointer text | Normal unless restored with `--checkout-lfs` from a backup created with `--lfs`. |
+| Submodule directory is empty | Add `--checkout-submodules` when restoring a non-bare archive with embedded mirrors. |
+| GnuPG decryption fails | Confirm passphrase and archive integrity; no recovery without the passphrase. |
 | No backup manifest found | For an old ghbackup archive use `--allow-legacy`; otherwise do not bypass verification. |
 | Manifest hash/ref mismatch | Do not restore or trust the archive; use a previously verified snapshot. |
 | Non-portable names or escaping symlink | Use a bare backup where practical, and inspect/recover tracked files safely. |
@@ -446,16 +480,16 @@ The project remains a single script with standard library dependencies only. Tes
 
 ```bash
 python3 -m unittest -v
-python3 -m py_compile ghbackup.py test_ghbackup.py test_features.py test_batch_retention.py
+python3 -m py_compile ghbackup.py test_ghbackup.py test_features.py test_batch_retention.py test_extended.py
 ```
 
 The original seven regression tests are supplemented by twelve feature tests covering incremental pruning and changed default branch, standalone recovery without cache/source, empty-to-populated increments, mirror locking/fetch failure, sidecars and ZIP hashes, manifest tampering and ref mismatch, legacy recovery, unsafe archive paths, duplicate manifests, symlink chains and destination overwrite protection.
 
-Fifteen additional tests cover paginated organization discovery, token-safe API errors, input deduplication, batch failure behavior, managed retention across repositories, dry runs, age limits, sidecar handling, corrupt archives and symlink protection. A further regression test validates restores through a symbolic-link alias of a destination parent (as used by macOS temporary paths). All 35 tests passed locally on Linux with Python 3.12. Python 3.8 syntax was checked, and the full hosted CI matrix passed with Python 3.8/3.12/3.14 on Linux and Python 3.12 on macOS and Windows. Six POSIX-only tests were skipped on Windows. Live GitHub authentication and organization visibility are not covered by offline tests.
+Fifteen additional tests cover paginated organization discovery, token-safe API errors, input deduplication, batch failure behavior, managed retention across repositories, dry runs, age limits, sidecar handling, corrupt archives and symlink protection. A further regression test validates restores through a symbolic-link alias of a destination parent (as used by macOS temporary paths). All 35 tests passed locally on Linux with Python 3.12. Python 3.8 syntax was checked, and the full hosted CI matrix passed with Python 3.8/3.12/3.14 on Linux and Python 3.12 on macOS and Windows. Six POSIX-only tests were skipped on Windows. Live GitHub authentication and organization visibility are not covered by offline tests. v1.4 adds eleven tests for local Git LFS (including submodules), recursive pinned mirrors, mocked API metadata and GnuPG encryption/retention. Linux CI requires the real optional integrations; the local restricted executor cannot start the GnuPG agent, so encryption tests there are skipped. See current Actions results for hosted validation.
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for scheduling, Git LFS, submodules, encryption and GitHub metadata export. See [CHANGELOG.md](CHANGELOG.md) for version history.
+See [ROADMAP.md](ROADMAP.md) for scheduling, broader GitHub coverage, signing, remote storage and deduplication. See [CHANGELOG.md](CHANGELOG.md) for version history.
 
 ## License
 

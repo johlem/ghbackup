@@ -1,6 +1,6 @@
 # Roadmap
 
-Done items are implemented in v1.3.0; remaining items are proposals, not scheduled releases.
+Done items are implemented in v1.4.0; remaining items are proposals, not scheduled releases.
 
 ## Completed — Backup reliability
 
@@ -23,10 +23,13 @@ Done items are implemented in v1.3.0; remaining items are proposals, not schedul
 
 ## Future — Expanded coverage
 
-- [ ] Explicit Git LFS object backup and restoration.
-- [ ] Recursive submodule backup and restoration at recorded commits.
-- [ ] GitHub API exports for issues, pull request metadata, release assets and settings; clearly document permission/rate-limit requirements.
-- [ ] Optional archive encryption or signing using established tools.
+- [x] Explicit Git LFS object backup and offline restoration.
+- [x] Recursive default-HEAD submodule backup and offline restoration at recorded commits.
+- [ ] Historical submodule graph capture across all branches and tags.
+- [x] GitHub API exports for issues, pull requests, discussions/reviews, releases and asset metadata.
+- [ ] Release asset binary downloads, repository settings and metadata reimport tooling.
+- [x] Optional GnuPG archive encryption (AES-256).
+- [ ] Public-key encryption mode and archive signing.
 - [ ] Upload verified archives to remote storage with integrity checks.
 - [ ] Optional content-addressed or deduplicated local storage (distinct from incremental network fetch).
 
