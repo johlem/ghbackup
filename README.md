@@ -43,7 +43,7 @@
 - Enough disk space for the clone, optional checkout, temporary ZIP and persistent mirror (if incremental).
 - A destination filesystem supporting **hard links** for backup publication (typical ext4/APFS/NTFS volumes; FAT/exFAT are not supported for final ZIP publication).
 
-No pip packages need to be installed. Linux has been tested; macOS and Windows are intended targets but have not yet been validated. Filesystem semantics can differ.
+No pip packages need to be installed. The offline CI suite has passed on Linux, macOS and Windows. Filesystem semantics can differ; POSIX-only symlink and permission tests are skipped on Windows, and live GitHub authentication and removable filesystems have not been validated.
 
 ## Quick start
 
@@ -417,7 +417,7 @@ The [CI workflow](.github/workflows/ci.yml) runs on pushes to `main`, pull reque
 | Windows latest | 3.12 |
 | macOS latest | 3.12 |
 
-No real repository backup, retention operation on user files or GitHub API token is involved in CI. Tests create isolated local fixtures and mock API responses. See the [Actions page](https://github.com/johlem/ghbackup/actions) for actual run results. The workflow is not a scheduled backup service.
+No real repository backup, retention operation on user files or GitHub API token is involved in CI. Tests create isolated local fixtures and mock API responses. Read the [successful v1.3.0 CI run](https://github.com/johlem/ghbackup/actions/runs/52519728297) (all five jobs passed, with six POSIX-only tests skipped on Windows), and the [Actions page](https://github.com/johlem/ghbackup/actions) for subsequent results. The workflow is not a scheduled backup service.
 
 ## Troubleshooting
 
@@ -451,7 +451,7 @@ python3 -m py_compile ghbackup.py test_ghbackup.py test_features.py test_batch_r
 
 The original seven regression tests are supplemented by twelve feature tests covering incremental pruning and changed default branch, standalone recovery without cache/source, empty-to-populated increments, mirror locking/fetch failure, sidecars and ZIP hashes, manifest tampering and ref mismatch, legacy recovery, unsafe archive paths, duplicate manifests, symlink chains and destination overwrite protection.
 
-Fifteen additional tests cover paginated organization discovery, token-safe API errors, input deduplication, batch failure behavior, managed retention across repositories, dry runs, age limits, sidecar handling, corrupt archives and symlink protection. A further regression test validates restores through a symbolic-link alias of a destination parent (as used by macOS temporary paths). All 35 tests passed locally on Linux with Python 3.12. Python 3.8 syntax is checked separately; the CI matrix tests additional interpreters and platforms when Actions runs. Live GitHub authentication and organization visibility are not covered by offline tests.
+Fifteen additional tests cover paginated organization discovery, token-safe API errors, input deduplication, batch failure behavior, managed retention across repositories, dry runs, age limits, sidecar handling, corrupt archives and symlink protection. A further regression test validates restores through a symbolic-link alias of a destination parent (as used by macOS temporary paths). All 35 tests passed locally on Linux with Python 3.12. Python 3.8 syntax was checked, and the full hosted CI matrix passed with Python 3.8/3.12/3.14 on Linux and Python 3.12 on macOS and Windows. Six POSIX-only tests were skipped on Windows. Live GitHub authentication and organization visibility are not covered by offline tests.
 
 ## Roadmap
 
