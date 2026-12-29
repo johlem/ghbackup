@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.0 — Extended backups and encryption
+
+- Added optional Git LFS history object capture, OID/size verification and offline working-tree hydration.
+- Added recursive default-HEAD GitHub submodule mirrors, pinned commit validation and offline working-tree restoration for non-bare backups.
+- Added paginated GitHub metadata export: issues and comments, PR conversations, reviews and review comments, releases and asset metadata.
+- Added GnuPG AES-256 symmetric encryption, encrypted sidecars, ciphertext SHA-256, transparent verify/manifest/restore and encrypted retention.
+- Extended manifest schema 1 with optional LFS, submodule, GitHub metadata and encryption fields; existing backups remain readable.
+- Added eleven optional-feature tests and required real LFS/GnuPG integration tests on Linux CI.
+
 ## 1.3.0 — Batch backups, organization discovery and retention
 
 - Added `batch` command with repeatable explicit repositories, UTF-8 repo lists, and paginated GitHub organization discovery via the standard library.

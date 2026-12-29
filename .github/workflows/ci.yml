@@ -31,6 +31,8 @@ jobs:
     env:
       GIT_TERMINAL_PROMPT: '0'
       PYTHONUTF8: '1'
+      GHBACKUP_REQUIRE_GPG_TEST: ${{ startsWith(matrix.os, 'ubuntu') && '1' || '0' }}
+      GHBACKUP_REQUIRE_LFS_TEST: ${{ startsWith(matrix.os, 'ubuntu') && '1' || '0' }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v6
@@ -46,7 +48,7 @@ jobs:
           git --version
           python ghbackup.py --version
       - name: Compile Python sources
-        run: python -m py_compile ghbackup.py test_ghbackup.py test_features.py test_batch_retention.py
+        run: python -m py_compile ghbackup.py test_ghbackup.py test_features.py test_batch_retention.py test_extended.py
       - name: Run offline regression and integration tests
         run: python -m unittest -v
       - name: Verify command-line help
