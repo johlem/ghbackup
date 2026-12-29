@@ -6,7 +6,7 @@
 - Added organization fork/archive filters, case-insensitive deduplication, dry-run selection, isolated repository directories and JSON per-repository reports.
 - Added per-repository count and age retention after successful backups, plus a standalone dry-run-by-default `prune` command.
 - Added managed filename and manifest eligibility markers, retention directory locks, verified-only deletion, sidecar checks, and same-second filename collision suffixes.
-- Added 15 offline tests (34 total), a cross-platform GitHub Actions CI workflow and full batch/retention documentation.
+- Added 15 offline batch/retention tests and a cross-platform GitHub Actions CI workflow. Fixed restore path canonicalization for symlinked temporary directory ancestors and added a regression test (35 total). Source/cache unavailability fixtures use directory renames so read-only Windows Git objects do not obstruct test setup.
 
 ## 1.2.0 — Incremental backups, restoration and manifests
 

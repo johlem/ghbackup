@@ -600,8 +600,12 @@ def inspect_archive(archive, bar, allow_legacy=False, stage=None):
             raise BackupError(f"Git repository depends on external storage: {unsafe}")
     total = sum(info.file_size for parts, (info, _) in entries.items()
                 if parts != (MANIFEST_NAME,))
-    if stage is not None and shutil.disk_usage(stage).free < total:
-        raise BackupError("Not enough free space for the uncompressed archive")
+    if stage is not None:
+        # macOS temp paths (for example /var) can have a symbolic-link ancestor.
+        # Canonicalize the private staging root before comparing lexical link targets.
+        stage = stage.resolve()
+        if shutil.disk_usage(stage).free < total:
+            raise BackupError("Not enough free space for the uncompressed archive")
     done = 0
     links = []
     for parts, (info, kind) in sorted(entries.items(), key=lambda item: (len(item[0]), item[0])):

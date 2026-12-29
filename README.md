@@ -451,7 +451,7 @@ python3 -m py_compile ghbackup.py test_ghbackup.py test_features.py test_batch_r
 
 The original seven regression tests are supplemented by twelve feature tests covering incremental pruning and changed default branch, standalone recovery without cache/source, empty-to-populated increments, mirror locking/fetch failure, sidecars and ZIP hashes, manifest tampering and ref mismatch, legacy recovery, unsafe archive paths, duplicate manifests, symlink chains and destination overwrite protection.
 
-Fifteen additional tests cover paginated organization discovery, token-safe API errors, input deduplication, batch failure behavior, managed retention across repositories, dry runs, age limits, sidecar handling, corrupt archives and symlink protection. All 34 tests passed locally on Linux with Python 3.12. Python 3.8 syntax is checked separately; the CI matrix tests additional interpreters and platforms when Actions runs. Live GitHub authentication and organization visibility are not covered by offline tests.
+Fifteen additional tests cover paginated organization discovery, token-safe API errors, input deduplication, batch failure behavior, managed retention across repositories, dry runs, age limits, sidecar handling, corrupt archives and symlink protection. A further regression test validates restores through a symbolic-link alias of a destination parent (as used by macOS temporary paths). All 35 tests passed locally on Linux with Python 3.12. Python 3.8 syntax is checked separately; the CI matrix tests additional interpreters and platforms when Actions runs. Live GitHub authentication and organization visibility are not covered by offline tests.
 
 ## Roadmap
 

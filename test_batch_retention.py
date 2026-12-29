@@ -168,7 +168,7 @@ class BatchRetentionTests(unittest.TestCase):
     def test_failed_backup_never_prunes_existing(self):
         previous = self.backup("first")
         newer = self.backup("first")
-        shutil.rmtree(self.origins["first"])
+        self.origins["first"].rename(self.root / "unavailable-first")
         self.cli("demo/first", self.output, "--keep", "1", "--quiet", "--no-prompt", ok=False)
         self.assertTrue(previous.exists())
         self.assertTrue(newer.exists())

@@ -99,9 +99,10 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(gb.sha256_file(one), before)
         self.assertEqual(len(list(cache.glob("*.git"))), 1)
         self.assertFalse(list(cache.glob("*.lock")))
-        # Neither the remote fixture nor the cache may be needed to restore.
-        shutil.rmtree(self.origin)
-        shutil.rmtree(cache)
+        # Make both paths inaccessible without deleting read-only Git objects
+        # (Git for Windows marks them read-only).
+        self.origin.rename(self.root / "unavailable-origin")
+        cache.rename(self.root / "unavailable-cache")
         restored1 = Path(self.cli("restore", one, self.root / "restore1", "--quiet",
                                   "--sha256", before).stdout.strip())
         restored2 = Path(self.cli("restore", two, self.root / "restore2", "--quiet").stdout.strip())
@@ -139,7 +140,7 @@ class FeatureTests(unittest.TestCase):
         self.assertIn("locked", proc.stderr)
         self.assertFalse(target.exists())
         lock.rmdir()
-        shutil.rmtree(self.origin)
+        self.origin.rename(self.root / "unavailable-origin")
         target = self.root / "offline.zip"
         self.cli("test/repo", target, "--incremental", "--cache-dir", cache, ok=False)
         self.assertFalse(target.exists())
@@ -237,6 +238,21 @@ class FeatureTests(unittest.TestCase):
         self.assertTrue((restored / "link").is_symlink())
         self.assertEqual(os.readlink(restored / "link"), "script.sh")
         self.assertTrue((restored / "script.sh").stat().st_mode & stat.S_IXUSR)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlinks")
+    def test_restore_through_symlinked_destination_parent(self):
+        (self.origin / "link").symlink_to("file.txt")
+        self.git("add", "link")
+        self.git("commit", "-m", "internal symlink")
+        archive = self.backup("symlink-parent.zip")
+        real = self.root / "real"
+        real.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(real, target_is_directory=True)
+        recovered = Path(self.cli("restore", archive, alias / "new", "--quiet").stdout.strip())
+        self.assertTrue((recovered / "link").is_symlink())
+        self.assertEqual((recovered / "link").read_text(), "first\n")
+        self.assertTrue((real / "new" / "repo" / "file.txt").exists())
 
     @unittest.skipUnless(os.name == "posix", "POSIX symlinks")
     def test_restore_rejects_symlink_chain_escape(self):
