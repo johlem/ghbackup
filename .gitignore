@@ -11,3 +11,7 @@ dist/
 .env
 *.zip
 .ghbackup-*/
+.ghbackup-cache/
+.ghbackup-cache-*/
+.ghbackup-restore-*/
+*.zip.manifest.json

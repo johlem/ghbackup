@@ -1,28 +1,32 @@
 # Roadmap
 
-These are proposals, not implemented or scheduled features.
+Done items are implemented in v1.2.0; remaining items are proposals, not scheduled releases.
 
-## Priority 1 — Backup and restore reliability
+## Completed — Backup reliability
 
-- [ ] Persistent local mirrors and incremental fetches; retain independent verified snapshots.
-- [ ] Restore/verify subcommands with safe extraction, path checks, symlink handling and Git validation.
-- [ ] JSON manifest containing source URL (without credentials), refs, default HEAD, timestamp, archive size and checksum.
-- [ ] Disk-space preflight and optional checksum sidecar.
+- [x] Persistent mirror and incremental fetches, retaining independent verified snapshots.
+- [x] Restore and verify commands with staged extraction, path checks, symlink handling and Git validation.
+- [x] Schema-versioned JSON manifest containing repository, refs, default HEAD, timestamps, modes and per-file SHA-256.
+- [x] Optional sidecar with archive filename, size and digest.
+- [x] Restore free-space check.
+- [ ] Backup disk-space estimation/preflight.
 - [ ] CI across supported Python versions, Linux, macOS and Windows; test removable filesystem behavior.
 
-## Priority 2 — Automation
+## Next — Automation and management
 
-- [ ] Multi-repository input from a config file or a GitHub organization.
+- [ ] Multiple repositories from a config file or GitHub organization.
 - [ ] Retention policies with dry-run and safe deletion of verified, managed archives only.
 - [ ] Retry policy, timeouts and structured logs.
 - [ ] Scheduled backups and notifications.
+- [ ] Manifest filtering or summary output for very large archives.
 
-## Priority 3 — Expanded coverage
+## Future — Expanded coverage
 
 - [ ] Explicit Git LFS object backup and restoration.
 - [ ] Recursive submodule backup and restoration at recorded commits.
 - [ ] GitHub API exports for issues, pull request metadata, release assets and settings; clearly document permission/rate-limit requirements.
-- [ ] Optional archive encryption using established tools.
+- [ ] Optional archive encryption or signing using established tools.
 - [ ] Upload verified archives to remote storage with integrity checks.
+- [ ] Optional content-addressed or deduplicated local storage (distinct from incremental network fetch).
 
 Contributions and feature proposals are welcome through GitHub issues. Keep the basic backup path dependency-free where possible.

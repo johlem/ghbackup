@@ -2,17 +2,18 @@
 
 # ghbackup
 
-**Back up a GitHub repository to a single, verified ZIP.**
+**Verified, portable GitHub repository backups — full or incremental.**
 
 ![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/pip%20dependencies-none-22a06b)
+![Version](https://img.shields.io/badge/version-1.2.0-5865f2)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
-[Quick start](#quick-start) · [CLI reference](#command-line-reference) · [Restore](#restore-a-backup)
+[Quick start](#quick-start) · [Incremental backups](#incremental-backups) · [Restore](#restore-a-backup) · [Manifests](#backup-manifests) · [CLI reference](#command-line-reference)
 
 </div>
 
-`ghbackup` is a small, single-file Python utility for backing up the **Git history and accessible references** of a GitHub repository. By default, the ZIP also contains the checked-out files of the default branch. The tool uses Git itself, needs no pip packages, and verifies the archive before publishing it.
+`ghbackup` is a single-file Python utility that backs up the **accessible Git references and history** of a GitHub repository to a verified ZIP. Choose a full network clone or a reusable incremental mirror. Every ZIP is a **standalone snapshot**, not a delta that depends on previous backups or the cache.
 
 ![Illustrative terminal session showing a ghbackup run in English](docs/terminal-preview.png)
 
@@ -20,29 +21,30 @@
 
 ## Features
 
-- Mirror clone of accessible Git references, including branches and tags.
-- Default-branch working tree plus the `.git` directory, or a smaller bare mirror with `--bare`.
-- Public and private repositories over HTTPS or SSH, using your configured Git credentials.
-- Git object integrity validation (`git fsck --full`) and ZIP CRC verification.
-- ZIP64 support, preservation of Unix executable bits and symbolic link metadata where available.
-- Progress indicators, timestamped filenames, optional SHA-256 checksum.
-- Temporary files on the destination filesystem, with cleanup on ordinary errors and cancellation.
-- Publication of the completed ZIP without replacing an existing backup.
-- Interactive or command-line usage, with English messages.
+- Mirror clone of accessible Git references, including branches, tags and custom refs.
+- Optional persistent mirror for network-efficient incremental fetches; independent ZIPs on every successful run.
+- Default-branch working tree plus the `.git` directory, or bare mirror with `--bare`.
+- Public/private repositories via HTTPS or SSH using configured Git credentials.
+- Versioned JSON manifest in every new archive, including Git refs, HEAD and per-file SHA-256 hashes.
+- Optional JSON sidecar containing the final ZIP size and SHA-256 digest.
+- Dedicated `verify`, `manifest` and `restore` commands, with CRC and manifest checks.
+- Staged restore with traversal, duplicate-path, symlink and overwrite protections; restored Git integrity checks.
+- ZIP64, executable bits and supported symbolic link metadata.
+- Temporary workspace on the output filesystem, no-clobber publication, English progress and error messages.
 
 ## Requirements
 
 - Python 3.8 or newer (tested on Python 3.12).
-- Git installed and on your `PATH`.
-- Network access to GitHub and permission to read the repository.
-- Enough destination disk space for the clone, optional checkout and final archive.
-- A destination filesystem supporting **hard links** (e.g. typical ext4/APFS/NTFS volumes). Filesystems without hard-link support, such as FAT/exFAT, are not supported for final publication.
+- Modern Git installed and on your `PATH` (tested with Git 2.56).
+- Network access to GitHub and permission to read the repository for backup. Restore and verify can be performed offline.
+- Enough disk space for the clone, optional checkout, temporary ZIP and persistent mirror (if incremental).
+- A destination filesystem supporting **hard links** for backup publication (typical ext4/APFS/NTFS volumes; FAT/exFAT are not supported for final ZIP publication).
 
-No Python packages need to be installed. Linux has been tested; macOS and Windows are intended targets but have not yet been validated. Filesystem semantics can differ.
+No pip packages need to be installed. Linux has been tested; macOS and Windows are intended targets but have not yet been validated. Filesystem semantics can differ.
 
 ## Quick start
 
-Clone this repository (you will need access if it is private):
+Clone this repository (access is required if it is private):
 
 ```bash
 git clone https://github.com/johlem/ghbackup.git
@@ -50,13 +52,13 @@ cd ghbackup
 python3 ghbackup.py owner/repository ~/backups
 ```
 
-On Windows, use `py -3` instead of `python3` if needed:
+On Windows, use `py -3` if needed:
 
 ```powershell
 py -3 ghbackup.py owner/repository C:\Backups
 ```
 
-A directory is created if needed. If the destination is a directory, the generated archive name follows the UTC format `owner_repository_YYYY-MM-DD_HHMMSSZ.zip`. If it is an explicit filename ending in `.zip`, that filename is used. Existing archives are never overwritten.
+A destination directory is created if needed. Generated ZIP names use UTC: `owner_repository_YYYY-MM-DD_HHMMSSZ.zip`. An explicit `.zip` filename is also accepted. Existing archives are never overwritten.
 
 ### Interactive mode
 
@@ -64,9 +66,9 @@ A directory is created if needed. If the destination is a directory, the generat
 python3 ghbackup.py
 ```
 
-The program prompts for a GitHub repository and a destination. To show all options, run `python3 ghbackup.py --help`.
+You will be prompted for the repository and destination. The original positional command is unchanged; `backup` is an optional explicit subcommand.
 
-### More examples
+### Examples
 
 ```bash
 # Explicit output filename
@@ -84,167 +86,281 @@ python3 ghbackup.py git@github.com:owner/repository.git ~/backups
 # Bare mirror to avoid duplicating checked-out files
 python3 ghbackup.py owner/repository ~/backups --bare
 
-# Faster archive creation without ZIP compression
+# Uncompressed ZIP
 python3 ghbackup.py owner/repository ~/backups --bare --store
 
-# Automation with checksum; result path on stdout, messages on stderr
-python3 ghbackup.py owner/repository ~/backups --bare --sha256 --quiet --no-prompt
+# Incremental mirror, verified ZIP, external manifest
+python3 ghbackup.py backup owner/repository ~/backups \
+  --incremental --bare --manifest-sidecar --sha256
 ```
+
+## Incremental backups
+
+The first run initializes a **persistent bare mirror**:
+
+```bash
+python3 ghbackup.py owner/repository ~/backups --incremental
+```
+
+Run the same command later. Git fetches changed refs and transfers missing objects rather than downloading a new complete clone from GitHub. Ref deletions and force-updates are reflected in the **new** snapshot; earlier ZIPs are never modified. The mirror HEAD is refreshed to reflect the remote default branch. If a later fetch finds no advertised HEAD, the snapshot may use a synthetic, unresolved local HEAD ref to avoid checking out an outdated default branch.
+
+By default, the mirror lives in a hidden `.ghbackup-cache/` directory beside the generated ZIP. The cache uses a SHA-256 key derived from the lowercase `owner/repository`; the mirror is stored as `<key>.git`. To place it on another disk:
+
+```bash
+python3 ghbackup.py owner/repository ~/backups \
+    --incremental --cache-dir ~/.cache/ghbackup --bare
+```
+
+| Mode | Network transfer | Local cache | New ZIP |
+| --- | --- | --- | --- |
+| Standard | Fresh mirror clone | None | Complete |
+| First incremental | Fresh mirror clone | Created | Complete |
+| Later incremental | Git fetch of missing objects and ref changes | Reused | Complete |
+
+The local cache is cloned using `--mirror --no-local` into a temporary independent snapshot. No external alternates or cache dependencies are included. The script compares the snapshot's refs and HEAD to the cache before archiving.
+
+**Important:** this is incremental *network transfer*, not an incremental ZIP format or a block-level deduplicating storage system. Each run still creates and verifies a complete archive. If a repository is unchanged, it still produces a new ZIP. The cache requires extra disk space; Git may retain unreachable objects until ordinary Git maintenance. Preserve multiple ZIP snapshots to recover refs deleted upstream.
+
+### Cache safety and recovery
+
+- A per-repository lock prevents simultaneous ghbackup processes from updating the same mirror.
+- A failed fetch does not produce a new archive; earlier archives remain usable.
+- If the cache is missing, a new mirror is created. If damaged or misassociated, the tool errors rather than silently discarding it.
+- Rebuild by stopping all jobs, moving the old cache directory to a safe location, then rerunning with `--incremental`. Do not delete the only copy of unbacked-up objects.
+- Abrupt termination may leave a `<key>.lock` directory. Remove that specific empty lock only after confirming no job is using the mirror. Temporary cache/backup directories may also remain after a forced kill or power loss.
+- Use a trusted, access-restricted cache directory. Newly created cache directories use private permissions on POSIX; pre-existing directories and non-POSIX ACLs are your responsibility.
+- Git fetch and the remote HEAD query are not a transactional GitHub-wide snapshot. If the default branch changes during fetch, ghbackup may ask you to retry.
+
+## Backup manifests
+
+Every new archive contains `ghbackup-manifest.json` at its top level, beside the repository directory. It records:
+
+- Schema version, tool version, sanitized source, repository name, UTC timestamps and mode.
+- Whether an incremental mirror was reused and whether Git checks ran.
+- HEAD ref and commit, plus all mirrored ref names and object IDs.
+- The complete file/symlink inventory, uncompressed sizes, modes, per-entry SHA-256 checksums, and aggregate counts.
+
+Print a verified embedded manifest:
+
+```bash
+python3 ghbackup.py manifest project.zip
+```
+
+Or generate an external sidecar with the final ZIP size and SHA-256:
+
+```bash
+python3 ghbackup.py owner/repository ~/backups/project.zip \
+    --manifest-sidecar --sha256
+# Outputs project.zip and project.zip.manifest.json
+```
+
+The embedded manifest cannot contain the final archive hash without a circular dependency. The optional sidecar contains the full embedded manifest plus an `archive` object with the filename, exact byte size and final SHA-256; keep it separately from the ZIP when possible. The `--sha256` option prints the digest on stderr. No sidecar is generated unless requested.
+
+The ZIP and optional sidecar are individually published without overwriting existing files. They are **not a single atomic transaction**. If the ZIP succeeds but the sidecar cannot be published, the script returns an error identifying the already-created ZIP. The embedded manifest is still available.
+
+See [the manifest specification](docs/manifest.md) for all fields and assurance limits.
+
+## Verify a backup
+
+```bash
+python3 ghbackup.py verify project.zip
+```
+
+The verification command checks ZIP CRCs, archive paths and layout, file inventory, manifest sizes, modes and SHA-256 hashes. Supply an independently trusted archive digest to verify the whole ZIP:
+
+```bash
+python3 ghbackup.py verify project.zip --sha256 YOUR_64_HEX_SHA256
+```
+
+It does not execute Git or extract files. To independently validate actual Git refs and objects or check resolution of symbolic-link chains, use `restore` into a disposable new directory; the restore command runs those additional checks.
+
+Version 1.1 archives did not have manifests. They require explicit legacy opt-in:
+
+```bash
+python3 ghbackup.py verify old.zip --allow-legacy
+```
+
+Legacy verification checks ZIP CRC and safe layout but cannot compare the content to a manifest. Unsupported manifest versions are rejected, not treated as legacy.
+
+## Restore a backup
+
+Restore only archives from trusted sources. The restore command creates a new wrapper directory and places the recovered repository inside. It **refuses an existing destination**, even an empty directory.
+
+```bash
+python3 ghbackup.py restore project.zip ~/restored-project
+```
+
+The process validates the entire archive and restores it in a private temporary directory. It does not use unrestricted ZIP extraction. It validates paths and metadata before writing, rejects duplicates, checks CRC and manifest SHA-256, preserves safe symlinks and ordinary permission bits, runs `git fsck --full` and compares actual refs and HEAD to the manifest. Only after these checks does it reserve the new destination and move the staged repository into it.
+
+If a separately trusted final ZIP digest is available:
+
+```bash
+python3 ghbackup.py restore project.zip ~/restored-project \
+    --sha256 YOUR_64_HEX_SHA256
+```
+
+### Standard backup
+
+```bash
+python3 ghbackup.py restore project.zip ./restored
+git -C restored/repository branch -a
+git -C restored/repository tag
+git -C restored/repository log --all --oneline -n 10
+```
+
+The top-level repository directory usually matches the original repository name. It contains the default-branch files (when present) and `.git/`. Restores are local only and do not push anything to GitHub. The manifest filename is reserved; a repository with that exact case-insensitive name uses a `-repository` suffix for its root.
+
+### Bare mirror backup
+
+```bash
+python3 ghbackup.py restore mirror.zip ./restored-mirror
+git -C restored-mirror/repository show-ref
+git clone restored-mirror/repository working-copy
+```
+
+The recovered directory is a bare Git repository. The final clone makes a new local working copy. Keep the mirror if you need custom refs a normal clone may not copy.
+
+### Older archives
+
+```bash
+python3 ghbackup.py restore old.zip ./restored-legacy --allow-legacy
+```
+
+Legacy ZIPs still undergo CRC, structural and Git integrity checks, but no manifest hash or ref comparison is possible.
+
+### Restore limitations and safety
+
+- Absolute and traversal paths, ambiguous Windows names, backslashes, case/Unicode-normalization collisions, duplicate entries and entries nested beneath files or links are rejected. A full checkout with non-portable filenames may fail backup validation; try `--bare` to preserve the Git history without extracting such files.
+- Symbolic links are created only after ordinary files are extracted. Targets must be relative and stay inside the recovered repository, including after following link chains. Links escaping the repository, loops or symlinks inside Git metadata are rejected on restore. If your repository intentionally contains external links, its Git objects can still be recovered using a bare backup. `verify` does not resolve link targets.
+- External Git object storage (alternates or separate Git metadata directories) is not supported. The restore is designed for standalone ghbackup archives.
+- POSIX file permission bits are restored where the OS supports them; ownership, ACLs, extended attributes and directory timestamps are not restored. Windows symlink creation may require appropriate privileges and is not yet validated.
+- An archive with a self-consistent manifest is not necessarily trustworthy. A malicious archive can contain malicious Git configuration or source files. Use independently trusted ZIP digests and restore only archives you trust. Git validation is not a sandbox.
+- Do not use `git push --mirror` against an existing remote as a routine restore operation: it may overwrite or remove remote references. If publishing a restored repository, start with a separate empty destination and decide which refs to push.
 
 ## Command-line reference
 
 ```text
-ghbackup.py [repo] [dest] [--ssh] [--bare] [--store] [--sha256]
-            [--skip-git-check] [--quiet] [--no-prompt]
+ghbackup.py [backup] [repo] [dest] [options]
+ghbackup.py restore ARCHIVE DESTINATION [--sha256 DIGEST] [--allow-legacy] [--skip-git-check] [--quiet]
+ghbackup.py verify ARCHIVE [--sha256 DIGEST] [--allow-legacy] [--quiet]
+ghbackup.py manifest ARCHIVE [--sha256 DIGEST] [--quiet]
 ```
+
+### Backup arguments
 
 | Argument | Description |
 | --- | --- |
-| `repo` | `owner/repo`, HTTPS GitHub URL, or SSH GitHub URL. Prompts if omitted. |
+| `repo` | `owner/repo`, HTTPS GitHub URL or SSH GitHub URL. Prompts if omitted. |
 | `dest` | Destination directory or explicit ZIP filename. Prompts if omitted. |
+| `--incremental` | Initialize or reuse a persistent mirror for network-efficient backups. |
+| `--cache-dir DIR` | Override the mirror cache directory; requires `--incremental`. |
+| `--manifest-sidecar` | Publish an additional `.zip.manifest.json` with final ZIP SHA-256 and size. |
 | `--ssh` | Force SSH authentication. |
 | `--bare` | Archive only the bare Git mirror, without a working tree. |
-| `--store` | Use ZIP storage without compression. |
-| `--sha256` | Print the completed archive's SHA-256 digest on stderr. |
-| `--skip-git-check` | Skip Git object validation; ZIP CRC checking still runs. |
+| `--store` | Create ZIP without compression. |
+| `--sha256` | Print final archive digest on stderr. |
+| `--skip-git-check` | Skip Git object validation; ZIP and manifest checks still run. |
 | `--quiet` | Hide progress bars (summary, warnings and errors remain). |
 | `--no-prompt` | Disable Git terminal credential prompts; both positional arguments are required. SSH agents/helpers can still behave independently. |
+| `--version` | Show the version. |
 | `-h`, `--help` | Print usage. |
 
-Repository URLs with embedded usernames, passwords or tokens are deliberately rejected.
+### Restore, verify and manifest arguments
+
+| Argument | Command | Description |
+| --- | --- | --- |
+| `ARCHIVE` | All three | Path to ghbackup ZIP. |
+| `DESTINATION` | restore | New directory for recovered repository; must not exist. |
+| `--sha256 DIGEST` | All three | Require a specific 64-character hexadecimal ZIP digest. |
+| `--allow-legacy` | restore, verify | Accept v1.1 ZIPs without a manifest, with reduced assurance. |
+| `--skip-git-check` | restore | Skip restored `git fsck`; manifest/content and ref comparisons still run. |
+| `--quiet` | All three | Hide progress bars. |
+| `--help` | All three | Command-specific usage. |
 
 ## What is included?
 
-| Data | Default | Bare mode |
+| Data | Standard | Bare mode |
 | --- | :---: | :---: |
 | Accessible Git branches, tags and other refs | ✓ | ✓ |
-| Git objects/history reachable through the mirrored refs | ✓ | ✓ |
-| Checked-out default-branch files (when HEAD resolves to a commit) | ✓ | — |
+| Git objects/history reachable through mirrored refs | ✓ | ✓ |
+| Default-branch files (when HEAD resolves to a commit) | ✓ | — |
+| Embedded JSON manifest | ✓ | ✓ |
 | Git LFS pointer files in Git history | ✓ | ✓ |
 | Git LFS binary objects | — | — |
 | Contents of submodule repositories | — | — |
 | Issues, PR discussions, release assets, Actions artifacts, settings, wikis | — | — |
 | Unpushed local work or server-hidden/deleted refs | — | — |
 
-This is a **Git backup**, not a full export of the GitHub platform. The code intentionally skips LFS smudge downloads. An empty repository or invalid remote default HEAD may produce a backup without a checked-out working tree.
+This is a **Git backup**, not a complete export of the GitHub platform. The code intentionally skips LFS smudge downloads. Empty repositories or unavailable default HEADs can produce backups without a checked-out working tree.
 
 ## Private repositories and security
 
-Authenticate outside the program using a Git credential helper or an SSH key with read access to the repository. Avoid putting tokens on the command line. An existing SSH configuration is respected.
+Authenticate outside the program using a Git credential helper or an SSH key with read access to the repository. URLs containing usernames, passwords or tokens are deliberately rejected; do not put credentials on the command line.
 
-For unattended SSH, configure a trusted known-host entry and an appropriate SSH agent or batch-mode configuration before running. For HTTPS, ensure the credential helper works without terminal prompts.
+For unattended SSH, configure a trusted known-host entry and appropriate SSH agent or batch-mode configuration. For HTTPS, ensure the credential helper works without terminal prompts.
 
-Archives may contain sensitive files or secrets committed anywhere in history. On POSIX, the archive is assigned mode `0600` prior to publication, but Windows ACLs and network-share permissions are not managed by the script. Store backups in a restricted location; the ZIP is **not encrypted**. Verify the archive before restoring and extract only trusted archives.
+Archives, manifests and mirror caches may contain secrets or confidential files committed anywhere in history. ZIPs and sidecars are assigned mode `0600` prior to publication on POSIX; Windows ACLs and network-share permissions are not managed by the script. Store backups in an access-restricted location. Archives are **not encrypted** and manifests are **not digitally signed**.
 
 ## How backup works
 
-1. Validate repository and output path; create a temporary workspace beside the destination.
-2. Run `git clone --mirror --no-local` to capture accessible references and objects.
+1. Validate source and destination; create a temporary workspace.
+2. Clone a remote mirror, or lock and refresh the persistent mirror followed by an independent local clone.
 3. Validate Git objects with `git fsck --full` unless explicitly skipped.
-4. In default mode, convert the mirror into a regular repository and check out the default branch, if available.
-5. Write a ZIP with ZIP64 support and preserve file/symlink metadata.
-6. Read all entries back to verify their CRCs; optionally compute SHA-256.
-7. Publish the completed ZIP via an atomic hard link without overwriting an existing file; remove the temporary workspace.
-
-The archive is not made visible at the final path until the checks succeed. A process killed abruptly or a power loss can leave a hidden `.ghbackup-*` temporary directory; remove it only after confirming no backup is still running.
-
-## Restore a backup
-
-> Restore into a new directory first. Never extract an unknown archive into an existing project. Use a ZIP extraction tool that preserves Unix permissions and symlinks if those are important (e.g. `unzip` on Linux).
-
-List the archive and confirm it is the one you want:
-
-```bash
-unzip -l project.zip
-unzip -t project.zip
-```
-
-### Standard backup
-
-```bash
-mkdir restored
-unzip project.zip -d restored
-git -C restored/repository fsck --full
-git -C restored/repository branch -a
-git -C restored/repository tag
-git -C restored/repository log --all --oneline -n 10
-```
-
-The top-level directory matches the original repository name. An ordinary archive contains both the working tree and `.git/`. You can open the restored directory, inspect historical versions and switch branches locally.
-
-### Bare mirror backup
-
-```bash
-mkdir restored-mirror
-unzip project.zip -d restored-mirror
-git -C restored-mirror/repository fsck --full
-git -C restored-mirror/repository show-ref
-git clone restored-mirror/repository working-copy
-```
-
-The extracted directory is a bare Git repository. The final clone makes a new local working copy. Keep the original mirror archive if you need custom refs that a normal clone may not copy.
-
-### Check the optional SHA-256
-
-Compare a digest calculated from the downloaded archive with the digest saved from the original backup run:
-
-```bash
-sha256sum project.zip
-# macOS equivalent:
-shasum -a 256 project.zip
-```
-
-PowerShell:
-
-```powershell
-Get-FileHash project.zip -Algorithm SHA256
-```
-
-The `--sha256` switch prints the digest; it does not automatically create a sidecar .sha256 file. A digest only detects modification if the expected value is stored separately and trusted.
-
-Do not run `git push --mirror` against an existing remote as a routine restore step: it may overwrite or remove remote references. If publishing a restored repository, first create a separate empty destination and decide which refs you intend to push.
+4. Optionally convert the mirror into a regular repository and check out the default branch.
+5. Collect Git refs and HEAD; write ZIP64-compatible contents and embedded manifest, hashing file data as it streams.
+6. Read ZIP entries back, verify CRCs and manifest SHA-256 hashes; optionally compute whole-archive digest and prepare sidecar.
+7. Atomically publish the archive via a hard link with no overwrite; optionally publish sidecar; remove temporary workspace.
 
 ## Automation
 
-Run with `--no-prompt` and configured credentials. On success stdout contains the absolute archive path; progress, status, checksum and errors are on stderr. A zero exit status indicates success; errors return nonzero (interrupts return 130, invalid CLI usage typically 2).
+Run with `--no-prompt` and configured credentials. Successful backup, verify and restore commands write an absolute result path to stdout; messages and checksums are emitted on stderr. The manifest command writes JSON to stdout. Exit status zero means success; errors return nonzero (interrupts return 130, invalid CLI usage typically 2).
 
-Example POSIX shell wrapper:
+Example POSIX wrapper:
 
 ```bash
 #!/bin/sh
 set -eu
 python3 /opt/ghbackup/ghbackup.py owner/repository /srv/backups \
-  --bare --sha256 --quiet --no-prompt
+  --incremental --cache-dir /srv/ghbackup-cache \
+  --bare --manifest-sidecar --sha256 --quiet --no-prompt
 ```
 
-Call the wrapper from cron or a scheduler with a restricted log destination. Ensure the scheduler has access to Git and authentication; prevent overlapping jobs if they use the same target. Built-in scheduling, incremental fetch and retention are not implemented yet.
+Run from cron or another scheduler, with a restricted log destination. Ensure the scheduler has access to Git, credential helpers and a trusted cache. Prevent overlapping jobs targeting the same output path; the mirror lock protects one repository cache, not unrelated output paths. Built-in scheduling and retention are not implemented yet.
 
 ## Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
-| `Git not found` | Install Git and include it on your PATH. |
-| Git authentication or clone fails | Confirm repository URL/access, Git credential helper or SSH key/agent. |
-| Archive already exists | Choose another output name or directory. Automatic names have second-level UTC precision. |
-| Publication impossible | Check free space, permissions and hard-link support of the destination filesystem. |
-| No checked-out files | Check whether the origin is empty, HEAD is unresolved or `--bare` was used. |
-| LFS files contain pointer text | Expected behavior; LFS binary objects require a separate backup. |
-| ZIP or Git integrity check fails | Keep the prior backup, inspect the error and retry after correcting the source/storage issue. |
+| Git not found | Install Git and include it on your PATH. |
+| Git authentication or clone fails | Confirm URL/access, Git credential helper or SSH key/agent. |
+| Archive already exists | Choose another output name; automatic names have second-level UTC precision. |
+| Cache is locked | Wait for the active job; manually remove a stale lock only if no job is running. |
+| Remote default branch changed while fetching | Retry the backup; the mirror is refreshed again. |
+| Publication impossible | Check free space, permissions and hard-link support. |
+| ZIP published but sidecar failed | Keep the valid ZIP; extract its manifest with `manifest` and calculate the ZIP hash separately. |
+| No checked-out files | Check whether origin is empty, HEAD is unresolved or `--bare` was used. |
+| LFS files contain pointer text | Expected; LFS binary objects need a separate backup. |
+| No backup manifest found | For an old ghbackup archive use `--allow-legacy`; otherwise do not bypass verification. |
+| Manifest hash/ref mismatch | Do not restore or trust the archive; use a previously verified snapshot. |
+| Non-portable names or escaping symlink | Use a bare backup where practical, and inspect/recover tracked files safely. |
+| Restore destination exists | Choose a new directory; ghbackup does not merge or overwrite restores. |
 
 ## Development and testing
 
-The project is intentionally dependency-free. The local test suite creates temporary Git repositories and exercises full and bare backup/restore, reference and history preservation, URL validation, no-clobber publication, ZIP64 (with a lowered test threshold), CRC failures, link/permission metadata and cleanup.
+The project remains a single script with standard library dependencies only. Tests use temporary local Git fixtures; no GitHub account or network is required.
 
 ```bash
-python3 -m unittest -v test_ghbackup.py
-python3 -m py_compile ghbackup.py test_ghbackup.py
+python3 -m unittest -v
+python3 -m py_compile ghbackup.py test_ghbackup.py test_features.py
 ```
 
-Seven tests passed in the development environment (Python 3.12 on Linux). Python 3.8 syntax was checked, but older interpreters and live GitHub authentication have not been tested end-to-end. The tests use local Git fixtures and do not require a GitHub account or network access.
+The original seven regression tests are supplemented by twelve feature tests covering incremental pruning and changed default branch, standalone recovery without cache/source, empty-to-populated increments, mirror locking/fetch failure, sidecars and ZIP hashes, manifest tampering and ref mismatch, legacy recovery, unsafe archive paths, duplicate manifests, symlink chains and destination overwrite protection.
+
+All 19 tests passed on Linux with Python 3.12. Python 3.8 syntax is checked separately; older interpreters, Windows/macOS and live GitHub authentication have not been tested end-to-end.
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for proposed incremental backup, restore commands, manifests, multi-repository support, Git LFS, submodules, encryption and GitHub metadata export. See [CHANGELOG.md](CHANGELOG.md) for the initial implementation details.
+See [ROADMAP.md](ROADMAP.md) for multi-repository support, retention, Git LFS, submodules, encryption and GitHub metadata export. See [CHANGELOG.md](CHANGELOG.md) for version history.
 
 ## License
 
