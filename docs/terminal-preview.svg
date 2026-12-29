@@ -1,0 +1,49 @@
+<svg xml:space="preserve" xmlns="http://www.w3.org/2000/svg" width="1280" height="760" viewBox="0 0 1280 760">
+  <rect width="1280" height="760" rx="26" fill="#101722"/>
+  <rect x="18" y="18" width="1244" height="724" rx="22" fill="#0b1019" stroke="#304050" stroke-width="2"/>
+  <path d="M40 19H1240Q1261 19 1261 40V82H19V40Q19 19 40 19Z" fill="#1c2633"/>
+  <circle cx="48" cy="50" r="7" fill="#ff6c70"/><circle cx="70" cy="50" r="7" fill="#edc26b"/><circle cx="92" cy="50" r="7" fill="#4dd8a0"/>
+  <g font-family="DejaVu Sans, sans-serif">
+    <text x="640" y="57" fill="#b9c9d9" font-size="17" text-anchor="middle" font-weight="bold">ghbackup · Terminal</text>
+    <rect x="1057" y="35" width="177" height="31" rx="8" fill="#293747"/>
+    <text x="1145" y="55" font-size="13" fill="#d2dfeb" text-anchor="middle" letter-spacing="1">DEMO OUTPUT</text>
+  </g>
+  <g font-family="DejaVu Sans MiBno, monospace" font-size="19" fill="#dce6f2">
+    <text x="48" y="127"><tspan fill="#54dda3" font-weight="bold">demo@workstation</tspan><tspan fill="#9ca9be">:~/ghbackup$ </tspan>python3 ghbackup.py example/project ~/backups --sha256</text>
+    <text x="48" y="178" fill="#a2afc2">Repository  : <tspan fill="#e2ecf6">example/project</tspan></text>
+    <text x="48" y="207" fill="#a2afc2">Destination : <tspan fill="#e2ecf6">/home/demo/backups/example_project_2026-12-29_114500Z.zip</tspan></text>
+    <g fill="#dce6f2">
+      <text x="48" y="265">Inventory</text>
+      <text x="48" y="305">Preparing</text>
+      <text x="48" y="345">Downloading</text>
+      <text x="48" y="385">Resolving</text>
+      <text x="48" y="465">Checkout</text>
+      <text x="48" y="505">Compressing</text>
+      <text x="48" y="545">Verifying</text>
+    </g>
+    <g fill="#54dda3">
+      <text x="243" y="265">[████████████████████]</text>
+      <text x="243" y="305">[████████████████████]</text>
+      <text x="243" y="345">[████████████████████]</text>
+      <text x="243" y="385">[████████████████████]</text>
+      <text x="243" y="465">[████████████████████]</text>
+      <text x="243" y="505">[████████████████████]</text>
+      <text x="243" y="545">[████████████████████]</text>
+    </g>
+    <g fill="#a2afc2">
+      <text x="515" y="265">100%   412/412</text>
+      <text x="515" y="305">100%   183/183</text>
+      <text x="515" y="345">100%   412/412, 2.8 MiB</text>
+      <text x="515" y="385">100%   97/97</text>
+      <text x="48" y="435" fill="#e2ecf6">Checking Git objects and references...</text>
+      <text x="515" y="465">100%   84/84</text>
+      <text x="515" y="505">100%   6.4 MiB/6.4 MiB</text>
+      <text x="515" y="545">100%   6.4 MiB/6.4 MiB</text>
+    </g>
+    <path d="M48 577 H1230" stroke="#293747" stroke-width="1"/>
+    <text x="48" y="615" fill="#54dda3" font-weight="bold">Backup complete (3.1 MiB)</text>
+    <text x="48" y="647" fill="#a2afc2" font-size="17">SHA-256: 5a8e7c3d9b21f064e3ac0fae4318064edc2976a18fbcc5a21f9632e4d7b2c691</text>
+    <text x="48" y="685" fill="#dce6f2">/home/demo/backups/example_project_2026-12-29_114500Z.zip</text>
+    <text x="48" y="719" fill="#54dda3">demo@workstation:~/ghbackup$ <tspan fill="#dce6f2">▌</tspan></text>
+  </g>
+</svg>
