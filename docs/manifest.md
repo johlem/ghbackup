@@ -6,6 +6,8 @@ Retrieve it with `python3 ghbackup.py manifest archive.zip` (the command first v
 
 ## Fields
 
+The schema remains version 1. Version 1.3 adds optional retention management fields; v1.2 manifests without these fields still verify and restore but never become automated retention candidates.
+
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `format` | string | Always `ghbackup`. |
@@ -20,6 +22,8 @@ Retrieve it with `python3 ghbackup.py manifest archive.zip` (the command first v
 | `transfer_mode` | string | `full` or `incremental`. |
 | `cache_reused` | boolean | True when a previously initialized incremental mirror was reused. |
 | `git_check` | string | `passed` or `skipped`. |
+| `retention_managed` | boolean (v1.3+) | True only for automatically named archives. Absent in older versions. |
+| `managed_filename` | string/null (v1.3+) | Exact automatic ZIP basename for managed backups; null for explicit filenames. |
 | `head` | object | `ref`: symbolic HEAD ref (or null); `oid`: HEAD commit ID (or null for empty/unresolved HEAD). |
 | `refs` | object | Mapping from full Git reference name to object ID (40 or 64 lowercase hex characters); annotated tags record the tag object's ID. |
 | `files` | object | Mapping from archive member path to a file/symlink integrity record; directories and the manifest itself are excluded. |
@@ -39,7 +43,7 @@ Illustrative excerpt (values are fictitious; the complete inventory is omitted):
 {
   "format": "ghbackup",
   "schema_version": 1,
-  "tool_version": "1.2.0",
+  "tool_version": "1.3.0",
   "repository": "example/project",
   "source": "https://github.com/example/project.git",
   "root": "project",
@@ -49,6 +53,8 @@ Illustrative excerpt (values are fictitious; the complete inventory is omitted):
   "transfer_mode": "incremental",
   "cache_reused": true,
   "git_check": "passed",
+  "retention_managed": true,
+  "managed_filename": "example_project_2026-12-29_114500Z.zip",
   "head": {
     "ref": "refs/heads/main",
     "oid": "0123456789abcdef0123456789abcdef01234567"
@@ -88,6 +94,10 @@ python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["archive"]["sha2
 ```
 
 Use the printed value as the `--sha256 DIGEST` argument to `verify` or `restore`. Keep the expected digest in independent, trusted storage.
+
+## Retention eligibility
+
+The new management fields are necessary but not sufficient for automated deletion. Retention also checks filename/repository identity, creation date, Git-check status, CRC and manifest content, and sidecar integrity if present. See [retention safeguards](batch-retention.md#5-retention-safeguards).
 
 ## Assurance model
 

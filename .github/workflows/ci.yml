@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            python: '3.8'
+          - os: ubuntu-latest
+            python: '3.12'
+          - os: ubuntu-latest
+            python: '3.14'
+          - os: windows-latest
+            python: '3.12'
+          - os: macos-latest
+            python: '3.12'
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      PYTHONUTF8: '1'
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Show versions
+        run: |
+          python --version
+          git --version
+          python ghbackup.py --version
+      - name: Compile Python sources
+        run: python -m py_compile ghbackup.py test_ghbackup.py test_features.py test_batch_retention.py
+      - name: Run offline regression and integration tests
+        run: python -m unittest -v
+      - name: Verify command-line help
+        run: |
+          python ghbackup.py --help
+          python ghbackup.py batch --help
+          python ghbackup.py prune --help
+          python ghbackup.py restore --help
+          python ghbackup.py verify --help
+          python ghbackup.py manifest --help

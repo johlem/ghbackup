@@ -1,6 +1,6 @@
 # Roadmap
 
-Done items are implemented in v1.2.0; remaining items are proposals, not scheduled releases.
+Done items are implemented in v1.3.0; remaining items are proposals, not scheduled releases.
 
 ## Completed — Backup reliability
 
@@ -10,12 +10,13 @@ Done items are implemented in v1.2.0; remaining items are proposals, not schedul
 - [x] Optional sidecar with archive filename, size and digest.
 - [x] Restore free-space check.
 - [ ] Backup disk-space estimation/preflight.
-- [ ] CI across supported Python versions, Linux, macOS and Windows; test removable filesystem behavior.
+- [x] GitHub Actions matrix across selected Python versions, Linux, macOS and Windows.
+- [ ] Validate removable filesystem behavior.
 
 ## Next — Automation and management
 
-- [ ] Multiple repositories from a config file or GitHub organization.
-- [ ] Retention policies with dry-run and safe deletion of verified, managed archives only.
+- [x] Multiple repositories from explicit input, repository lists or GitHub organization.
+- [x] Retention policies with dry run and safe deletion of verified, managed archives only.
 - [ ] Retry policy, timeouts and structured logs.
 - [ ] Scheduled backups and notifications.
 - [ ] Manifest filtering or summary output for very large archives.

@@ -7,6 +7,8 @@ Usage:
   ghbackup.py git@github.com:owner/repository.git ~/backups
   ghbackup.py                      (interactive mode)
   ghbackup.py backup owner/repository /path --incremental
+  ghbackup.py batch /path --repo owner/repository --organization org
+  ghbackup.py prune /path --keep 3
   ghbackup.py verify archive.zip
   ghbackup.py manifest archive.zip
   ghbackup.py restore archive.zip /path/to/new-directory
@@ -30,9 +32,12 @@ import sys
 import tempfile
 import time
 import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -51,7 +56,7 @@ LABELS = {
     "Updating files": "Checkout",
 }
 CHUNK = 1024 * 1024
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 MANIFEST_NAME = "ghbackup-manifest.json"
 MANIFEST_LIMIT = 64 * 1024 * 1024
 HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -211,11 +216,11 @@ def git_snapshot(gitdir):
 
 
 @contextmanager
-def cache_lock(lock):
+def cache_lock(lock, label="Cache"):
     try:
         lock.mkdir(mode=0o700)
     except FileExistsError:
-        raise BackupError(f"Cache is locked: {lock}. Remove a stale lock only when no backup is running.") from None
+        raise BackupError(f"{label} is locked: {lock}. Remove a stale lock only when no backup or prune is running.") from None
     try:
         yield
     finally:
@@ -746,50 +751,410 @@ def archive_command(command, argv):
         bar.close()
 
 
-def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] in ("restore", "verify", "manifest"):
-        return archive_command(argv[0], argv[1:])
-    if argv and argv[0] == "backup":
-        argv.pop(0)
-    parser = argparse.ArgumentParser(
-        description="Back up accessible Git references and objects to a ZIP.",
-        epilog=("LFS content, submodules and non-Git GitHub data are excluded. "
-                "The destination must support hard links; automatically generated "
-                "filenames use UTC timestamps. Other commands: restore, verify, manifest (each supports --help)."),
-    )
-    parser.add_argument("repo", nargs="?", help="owner/repository or GitHub URL")
-    parser.add_argument("dest", nargs="?", help="destination directory or .zip filename")
-    parser.add_argument("--ssh", action="store_true", help="clone via SSH (private repositories with a key)")
+def positive_int(value):
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive integer") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def add_retention_options(parser, automatic=True):
+    parser.add_argument("--keep", type=positive_int, metavar="N",
+                        help="keep the newest N verified, managed snapshots per repository")
+    parser.add_argument("--retention-days", type=positive_int, metavar="DAYS",
+                        help="expire verified managed snapshots older than DAYS")
+    if automatic:
+        parser.add_argument("--retention-dry-run", action="store_true",
+                            help="report proposed retention deletions without deleting")
+
+
+def validate_backup_options(parser, args):
+    if args.cache_dir and not args.incremental:
+        parser.error("--cache-dir requires --incremental")
+    if args.retention_dry_run and not (args.keep or args.retention_days):
+        parser.error("--retention-dry-run requires --keep or --retention-days")
+    if args.skip_git_check and (args.keep or args.retention_days):
+        parser.error("automatic retention requires Git integrity checks")
+    if args.no_prompt:
+        os.environ["GIT_TERMINAL_PROMPT"] = "0"
+
+
+def add_backup_options(parser):
+    parser.add_argument("--ssh", action="store_true", help="clone via SSH")
     parser.add_argument("--bare", action="store_true", help="bare Git mirror only, without checked-out files")
     parser.add_argument("--store", action="store_true", help="store files without compression (faster)")
     parser.add_argument("--sha256", action="store_true", help="print the ZIP SHA-256 digest on stderr")
-    parser.add_argument("--skip-git-check", action="store_true", help="skip git fsck (ZIP CRC is still verified)")
+    parser.add_argument("--skip-git-check", action="store_true", help="skip git fsck (manifest and ZIP integrity still verified)")
     parser.add_argument("--quiet", action="store_true", help="hide progress bars")
     parser.add_argument("--no-prompt", action="store_true", help="disable Git terminal authentication prompts")
     parser.add_argument("--incremental", action="store_true", help="reuse a persistent mirror for network-efficient backups")
-    parser.add_argument("--cache-dir", help="mirror cache directory (default: .ghbackup-cache beside output)")
-    parser.add_argument("--manifest-sidecar", action="store_true", help="write a separate JSON manifest with final ZIP SHA-256 and size")
+    parser.add_argument("--cache-dir", help="mirror cache directory")
+    parser.add_argument("--manifest-sidecar", action="store_true", help="write JSON manifest with final ZIP SHA-256 and size")
+    add_retention_options(parser)
     parser.add_argument("--version", action="version", version=f"ghbackup {VERSION}")
+
+
+AUTO_NAME = re.compile(r"(?P<owner>[A-Za-z0-9][A-Za-z0-9-]*)_(?P<repo>[A-Za-z0-9._-]+)_"
+                       r"(?P<stamp>\d{4}-\d{2}-\d{2}_\d{6}Z)(?:-\d{3,})?\.zip\Z")
+
+
+def generated_target(directory, owner, name):
+    """Choose a fresh managed filename; callers hold the directory lock."""
+    prefix = f"{owner}_{name}_{datetime.now(timezone.utc):%Y-%m-%d_%H%M%S}Z"
+    i = 0
+    while True:
+        target = directory / (prefix + (f"-{i:03d}" if i else "") + ".zip")
+        if not os.path.lexists(target) and not os.path.lexists(Path(str(target) + ".manifest.json")):
+            return target
+        i += 1
+
+
+def file_identity(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise BackupError(f"Not a regular file: {path.name}")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def retained_candidate(path, match, now):
+    """Return a verified managed record; never consider arbitrary ZIPs deletable."""
+    identity = file_identity(path)
+    with path.open("rb") as stream, zipfile.ZipFile(stream) as archive:
+        manifest = read_manifest(archive, False)
+        if (manifest.get("retention_managed") is not True
+                or manifest.get("managed_filename") != path.name):
+            raise BackupError("not an automatically managed archive")
+        claimed = manifest.get("repository")
+        expected = f"{match['owner']}/{match['repo']}"
+        if not isinstance(claimed, str) or claimed.casefold() != expected.casefold():
+            raise BackupError("repository identity does not match managed filename")
+        # Reject malformed dates, future snapshots, skipped Git checks.
+        datetime.strptime(match["stamp"], "%Y-%m-%d_%H%M%SZ")
+        if manifest.get("git_check") != "passed":
+            raise BackupError("Git check was not recorded as passed")
+        value = manifest.get("created_utc")
+        if not isinstance(value, str):
+            raise BackupError("missing creation time")
+        created = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if created.tzinfo is None or created > now:
+            raise BackupError("invalid or future creation time")
+        inspect_archive(archive, Bar(enabled=False))
+    if file_identity(path) != identity:
+        raise BackupError("archive changed during verification")
+    sidecar = Path(str(path) + ".manifest.json")
+    side_identity = None
+    if os.path.lexists(sidecar):
+        side_identity = file_identity(sidecar)
+        if side_identity[2] > MANIFEST_LIMIT + 4096:
+            raise BackupError("sidecar too large")
+        with sidecar.open("r", encoding="utf-8") as src:
+            metadata = json.load(src, object_pairs_hook=unique_json)
+        if not isinstance(metadata, dict):
+            raise BackupError("invalid sidecar")
+        final = metadata.pop("archive", None)
+        if (metadata != manifest or not isinstance(final, dict)
+                or final.get("filename") != path.name
+                or final.get("size") != identity[2]
+                or final.get("sha256") != sha256_file(path)):
+            raise BackupError("sidecar does not match this archive")
+        if file_identity(sidecar) != side_identity or file_identity(path) != identity:
+            raise BackupError("archive or sidecar changed during verification")
+    return {"path": path, "identity": identity, "sidecar": sidecar,
+            "side_identity": side_identity, "repository": expected.lower(),
+            "created": created.astimezone(timezone.utc)}
+
+
+def retention_plan(directory, keep, days, repo_filter=None, *, now=None, current=None):
+    """Only verified, explicitly managed snapshots become deletion candidates."""
+    now = now or datetime.now(timezone.utc)
+    groups = {}
+    skipped = []
+    for path in sorted(directory.iterdir()):
+        match = AUTO_NAME.fullmatch(path.name)
+        if not match:
+            continue
+        slug = f"{match['owner']}/{match['repo']}".lower()
+        if repo_filter and slug != repo_filter:
+            continue
+        try:
+            candidate = retained_candidate(path, match, now)
+        except (BackupError, OSError, ValueError, UnicodeError, zipfile.BadZipFile,
+                RuntimeError, NotImplementedError, OverflowError) as error:
+            skipped.append({"path": str(path), "reason": str(error)})
+            continue
+        groups.setdefault(candidate["repository"], []).append(candidate)
+    if current is not None and not any(r["path"] == current for group in groups.values() for r in group):
+        raise BackupError("New backup was not eligible for retention; no archives deleted")
+    kept, remove = [], []
+    for records in groups.values():
+        records.sort(key=lambda r: (r["created"], r["path"].name), reverse=True)
+        for i, record in enumerate(records):
+            reasons = []
+            if keep is not None and i >= keep:
+                reasons.append(f"outside newest {keep}")
+            if days is not None and (now - record["created"]).total_seconds() > days * 86400:
+                reasons.append(f"older than {days} days")
+            if i == 0 or record["path"] == current or not reasons:
+                kept.append(record)
+            else:
+                record["reasons"] = reasons
+                remove.append(record)
+    return kept, remove, skipped
+
+
+def execute_retention(directory, keep, days, apply, repo_filter=None, current=None, now=None):
+    kept, remove, skipped = retention_plan(directory, keep, days, repo_filter,
+                                           now=now, current=current)
+    report = {
+        "directory": str(directory), "applied": apply, "keep": keep,
+        "retention_days": days, "kept": [str(r["path"]) for r in kept],
+        "candidates": [{"path": str(r["path"]), "reasons": r["reasons"],
+                        "sidecar": str(r["sidecar"]) if r["side_identity"] else None}
+                       for r in remove], "skipped": skipped, "deleted": [], "errors": [],
+    }
+    if apply:
+        # Validate all planned deletions and survivors again before deleting anything.
+        try:
+            for record in kept + remove:
+                if file_identity(record["path"]) != record["identity"]:
+                    raise BackupError("A verified archive changed after planning; no deletions performed")
+                if record["side_identity"]:
+                    if file_identity(record["sidecar"]) != record["side_identity"]:
+                        raise BackupError("A verified sidecar changed after planning; no deletions performed")
+                elif os.path.lexists(record["sidecar"]):
+                    raise BackupError("A sidecar appeared after planning; no deletions performed")
+        except (BackupError, OSError) as error:
+            report["errors"].append(str(error))
+            return report
+        for record in remove:
+            try:
+                # The directory lock serializes cooperating ghbackup processes.
+                if file_identity(record["path"]) != record["identity"]:
+                    raise BackupError("archive changed; refusing to delete")
+                if record["side_identity"]:
+                    if file_identity(record["sidecar"]) != record["side_identity"]:
+                        raise BackupError("sidecar changed; refusing to delete")
+                elif os.path.lexists(record["sidecar"]):
+                    raise BackupError("sidecar appeared; refusing to delete")
+                record["path"].unlink()
+                report["deleted"].append(str(record["path"]))
+                if record["side_identity"]:
+                    # Do not silently remove a replacement sidecar.
+                    if file_identity(record["sidecar"]) != record["side_identity"]:
+                        raise BackupError("ZIP deleted, but sidecar changed; leaving sidecar")
+                    record["sidecar"].unlink()
+                    report["deleted"].append(str(record["sidecar"]))
+            except (BackupError, OSError) as error:
+                report["errors"].append(f"{record['path']}: {error}")
+                break
+    return report
+
+
+def print_retention(report):
+    print(f"Retention {'applied' if report['applied'] else 'dry run'}: "
+          f"{len(report['kept'])} kept, {len(report['candidates'])} candidates, "
+          f"{len(report['skipped'])} skipped", file=sys.stderr)
+    for item in report["candidates"]:
+        print(f"  {'Candidate' if report['applied'] else 'Would delete'}: {item['path']}",
+              file=sys.stderr)
+    for item in report["skipped"]:
+        print(f"  Skipped: {item['path']} ({item['reason']})", file=sys.stderr)
+    for error in report["errors"]:
+        print(f"  Retention error: {error}", file=sys.stderr)
+
+
+def prune_command(argv):
+    parser = argparse.ArgumentParser(prog="ghbackup.py prune",
+                                     description="Plan retention (dry run unless --apply)")
+    parser.add_argument("directory", help="directory containing managed ZIP archives")
+    parser.add_argument("--repo", help="restrict retention to one owner/repository")
+    parser.add_argument("--batch", action="store_true", help="scan immediate batch repository subdirectories")
+    parser.add_argument("--apply", action="store_true", help="actually delete eligible snapshots")
+    add_retention_options(parser, automatic=False)
     args = parser.parse_args(argv)
-    if args.cache_dir and not args.incremental:
-        parser.error("--cache-dir requires --incremental")
-    if args.no_prompt:
-        os.environ["GIT_TERMINAL_PROMPT"] = "0"
-        if not args.repo or not args.dest:
-            parser.error("--no-prompt requires repo and dest")
+    if not (args.keep or args.retention_days):
+        parser.error("specify --keep and/or --retention-days")
+    repo_filter = None
+    if args.repo:
+        owner, name, _, _ = parse_repo(args.repo, False)
+        repo_filter = f"{owner}/{name}".lower()
+    directory = Path(args.directory).expanduser().absolute()
+    if not directory.is_dir():
+        raise BackupError("Retention directory does not exist")
+    dirs = [directory]
+    if args.batch:
+        dirs = [p for p in sorted(directory.iterdir()) if not p.is_symlink() and p.is_dir()
+                and re.fullmatch(r"[a-z0-9][a-z0-9-]*_[a-z0-9._-]+", p.name)]
+    reports = []
+    for folder in dirs:
+        try:
+            with cache_lock(folder / ".ghbackup-retention.lock", "Backup directory"):
+                report = execute_retention(folder, args.keep, args.retention_days,
+                                           args.apply, repo_filter)
+        except (BackupError, OSError) as error:
+            report = {"directory": str(folder), "applied": args.apply, "keep": args.keep,
+                      "retention_days": args.retention_days, "kept": [], "candidates": [],
+                      "skipped": [], "deleted": [], "errors": [str(error)]}
+        reports.append(report)
+        print_retention(report)
+    print(json.dumps({"reports": reports}, indent=2))
+    return int(any(report["errors"] for report in reports))
 
-    if not shutil.which("git"):
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward API credentials to another location."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def api_page(org, page, token):
+    """Read one GitHub organization repo page; no redirects or environment URL overrides."""
+    query = urllib.parse.urlencode({"type": "all", "sort": "full_name",
+                                   "direction": "asc", "per_page": 100, "page": page})
+    url = f"https://api.github.com/orgs/{urllib.parse.quote(org, safe='')}/repos?{query}"
+    headers = {"Accept": "application/vnd.github+json",
+               "X-GitHub-Api-Version": "2022-11-28",
+               "User-Agent": f"ghbackup/{VERSION}"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
+    opener = urllib.request.build_opener(NoRedirect())
+    try:
+        with opener.open(request, timeout=30) as response:
+            payload = response.read(32 * 1024 * 1024 + 1)
+            if len(payload) > 32 * 1024 * 1024:
+                raise BackupError("GitHub repository listing response exceeds size limit")
+            items = json.loads(payload)
+            link = response.headers.get("Link", "")
+    except urllib.error.HTTPError as error:
+        raise BackupError(f"GitHub organization listing failed (HTTP {error.code}); "
+                          "check access, organization name and API rate limits") from None
+    except (urllib.error.URLError, TimeoutError, ValueError, UnicodeError):
+        raise BackupError("GitHub organization listing failed (network or invalid response)") from None
+    if not isinstance(items, list):
+        raise BackupError("Unexpected GitHub repository listing response")
+    # Use the existence of the next link but construct the next page ourselves:
+    # never forward the Authorization header to a supplied Link URL.
+    has_next = bool(re.search(r'<[^>]+>\s*;\s*rel="next"', link, re.I))
+    return items, has_next
+
+
+def organization_repos(org, exclude_forks=False, exclude_archived=False):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", org):
+        raise BackupError("Invalid GitHub organization name")
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    result = []
+    page = 1
+    while True:
+        items, more = api_page(org, page, token)
+        if more and not items:
+            raise BackupError("GitHub returned an empty page with a next link")
+        for item in items:
+            if (not isinstance(item, dict) or not isinstance(item.get("full_name"), str)
+                    or not isinstance(item.get("fork"), bool)
+                    or not isinstance(item.get("archived"), bool)):
+                raise BackupError("Unexpected GitHub repository metadata")
+            owner, name, _, _ = parse_repo(item["full_name"], False)
+            if owner.lower() != org.lower():
+                raise BackupError("GitHub returned a repository outside the requested organization")
+            if (exclude_forks and item["fork"]) or (exclude_archived and item["archived"]):
+                continue
+            result.append(f"{owner}/{name}")
+        if not more:
+            return result
+        page += 1
+        if page > 10000:
+            raise BackupError("Organization pagination safety limit reached")
+
+
+def batch_repositories(args):
+    """Validate all inputs and complete discovery before any backups are started."""
+    raw = list(args.repo)
+    for filename in args.repo_file:
+        try:
+            for line in Path(filename).expanduser().read_text(encoding="utf-8-sig").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    raw.append(line)
+        except (OSError, UnicodeError) as error:
+            raise BackupError(f"Cannot read repository list: {error}") from None
+    # Validate explicit inputs first, then discover organizations.
+    parsed = [parse_repo(value, args.ssh) for value in raw]
+    for org in dict.fromkeys(name.lower() for name in args.organization):
+        parsed.extend(parse_repo(value, args.ssh) for value in
+                      organization_repos(org, args.exclude_forks, args.exclude_archived))
+    unique = {}
+    for item in parsed:
+        key = (item[0].lower(), item[1].lower())
+        unique.setdefault(key, item)
+    if not unique:
+        raise BackupError("No accessible repositories selected")
+    return list(unique.values())
+
+
+def batch_command(argv):
+    parser = argparse.ArgumentParser(prog="ghbackup.py batch",
+                                     description="Back up multiple repositories and organizations")
+    parser.add_argument("destination", help="root directory for per-repository backup folders")
+    parser.add_argument("--repo", action="append", default=[], help="repository or GitHub URL (repeatable)")
+    parser.add_argument("--repo-file", action="append", default=[], help="UTF-8 repository list (repeatable)")
+    parser.add_argument("--organization", "--org", action="append", default=[],
+                        help="discover repositories in a GitHub organization (repeatable)")
+    parser.add_argument("--exclude-forks", action="store_true", help="exclude forks from organization discovery")
+    parser.add_argument("--exclude-archived", action="store_true", help="exclude archived repos from organization discovery")
+    parser.add_argument("--fail-fast", action="store_true", help="stop after the first failed repository")
+    parser.add_argument("--dry-run", action="store_true", help="show selected repos and folders; do not write backups")
+    add_backup_options(parser)
+    args = parser.parse_args(argv)
+    if not (args.repo or args.repo_file or args.organization):
+        parser.error("specify --repo, --repo-file or --organization")
+    validate_backup_options(parser, args)
+    repos = batch_repositories(args)
+    destination = Path(args.destination).expanduser().absolute()
+    if os.path.lexists(destination) and not destination.is_dir():
+        raise BackupError("Batch destination must be a directory")
+    if args.incremental and not args.cache_dir:
+        args.cache_dir = str(destination / ".ghbackup-cache")
+    results = []
+    failed = False
+    if not args.dry_run and not shutil.which("git"):
         raise BackupError("Git not found; install Git first")
-    repo = args.repo or input("GitHub repository (owner/repository or URL): ")
-    owner, name, source, clean = parse_repo(repo, args.ssh)
-    dest = args.dest or input("Backup destination: ").strip()
-    if not dest:
-        raise BackupError("No destination path provided")
+    for item in repos:
+        owner, name, _, _ = item
+        folder = destination / f"{owner.lower()}_{name.lower()}"
+        record = {"repository": f"{owner}/{name}", "directory": str(folder)}
+        if args.dry_run:
+            record["status"] = "planned"
+        elif failed and args.fail_fast:
+            record["status"] = "skipped"
+        else:
+            try:
+                if folder.is_symlink():
+                    raise BackupError("Batch repository directory is a symbolic link")
+                target, report = run_backup(item, folder, args, force_directory=True)
+                record.update(status="success", archive=str(target))
+                if report:
+                    record["retention"] = report
+                    if report["errors"]:
+                        record["status"] = "failed"
+                        record["error"] = "Backup published but retention failed"
+                        failed = True
+            except (BackupError, OSError, zipfile.BadZipFile, RuntimeError, NotImplementedError) as error:
+                record.update(status="failed", error=str(error))
+                print(f"{record['repository']}: {error}", file=sys.stderr)
+                failed = True
+        results.append(record)
+    summary = {k: sum(r["status"] == k for r in results)
+               for k in ("planned", "success", "failed", "skipped")}
+    print(json.dumps({"dry_run": args.dry_run, "summary": summary, "results": results}, indent=2))
+    return int(failed)
 
-    target = Path(os.path.abspath(os.path.expanduser(dest)))
-    if target.is_dir() or target.suffix.lower() != ".zip":
-        target = target / f"{owner}_{name}_{datetime.now(timezone.utc):%Y-%m-%d_%H%M%S}Z.zip"
+
+def create_backup(parsed, target, args, generated):
+    owner, name, source, clean = parsed
     if os.path.lexists(target):
         raise BackupError(f"{target} already exists; refusing to overwrite")
     sidecar = Path(str(target) + ".manifest.json")
@@ -825,6 +1190,7 @@ def main(argv=None):
                 "created_utc": datetime.now(timezone.utc).isoformat(),
                 "transfer_mode": "incremental" if args.incremental else "full",
                 "cache_reused": reused, "git_check": "skipped" if args.skip_git_check else "passed",
+                "retention_managed": generated, "managed_filename": target.name if generated else None,
                 **git_snapshot(gitdir),
             }
             make_zip(workdir, partial, bar, store=args.store, manifest=manifest)
@@ -852,12 +1218,76 @@ def main(argv=None):
         print(f"SHA-256: {digest}", file=sys.stderr)
     if args.manifest_sidecar:
         print(f"Manifest: {sidecar}", file=sys.stderr)
+    return target
+
+
+def run_backup(parsed, dest, args, force_directory=False):
+    owner, name, _, _ = parsed
+    target = Path(os.path.abspath(os.path.expanduser(dest)))
+    generated = force_directory or target.is_dir() or target.suffix.lower() != ".zip"
+    policy = args.keep is not None or args.retention_days is not None
+    if policy and not generated:
+        raise BackupError("Automatic retention requires a destination directory, not an explicit ZIP filename")
+    if generated:
+        target.mkdir(parents=True, exist_ok=True)
+        lock = cache_lock(target / ".ghbackup-retention.lock", "Backup directory")
+    else:
+        lock = nullcontext()
+    with lock:
+        if generated:
+            target = generated_target(target, owner, name)
+        create_backup(parsed, target, args, generated)
+        report = None
+        if policy:
+            try:
+                report = execute_retention(target.parent, args.keep, args.retention_days,
+                                           not args.retention_dry_run,
+                                           f"{owner}/{name}".lower(), current=target)
+            except (BackupError, OSError) as error:
+                report = {"directory": str(target.parent), "applied": not args.retention_dry_run,
+                          "kept": [], "candidates": [], "skipped": [], "deleted": [],
+                          "errors": [str(error)]}
+            print_retention(report)
+        return target, report
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in ("restore", "verify", "manifest"):
+        return archive_command(argv[0], argv[1:])
+    if argv and argv[0] == "batch":
+        return batch_command(argv[1:])
+    if argv and argv[0] == "prune":
+        return prune_command(argv[1:])
+    if argv and argv[0] == "backup":
+        argv.pop(0)
+    parser = argparse.ArgumentParser(
+        description="Back up accessible Git references and objects to a ZIP.",
+        epilog=("Other commands: batch, prune, restore, verify, manifest (each supports --help). "
+                "LFS content, submodules and non-Git GitHub data are excluded."),
+    )
+    parser.add_argument("repo", nargs="?", help="owner/repository or GitHub URL")
+    parser.add_argument("dest", nargs="?", help="destination directory or .zip filename")
+    add_backup_options(parser)
+    args = parser.parse_args(argv)
+    validate_backup_options(parser, args)
+    if args.no_prompt and (not args.repo or not args.dest):
+        parser.error("--no-prompt requires repo and dest")
+    if not shutil.which("git"):
+        raise BackupError("Git not found; install Git first")
+    repo = args.repo or input("GitHub repository (owner/repository or URL): ")
+    parsed = parse_repo(repo, args.ssh)
+    dest = args.dest or input("Backup destination: ").strip()
+    if not dest:
+        raise BackupError("No destination path provided")
+    target, report = run_backup(parsed, dest, args)
     print(target)
+    return int(bool(report and report["errors"]))
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (KeyboardInterrupt, EOFError):
         print("\nInterrupted.", file=sys.stderr)
         sys.exit(130)

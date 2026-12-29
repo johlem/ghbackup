@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0 — Batch backups, organization discovery and retention
+
+- Added `batch` command with repeatable explicit repositories, UTF-8 repo lists, and paginated GitHub organization discovery via the standard library.
+- Added organization fork/archive filters, case-insensitive deduplication, dry-run selection, isolated repository directories and JSON per-repository reports.
+- Added per-repository count and age retention after successful backups, plus a standalone dry-run-by-default `prune` command.
+- Added managed filename and manifest eligibility markers, retention directory locks, verified-only deletion, sidecar checks, and same-second filename collision suffixes.
+- Added 15 offline tests (34 total), a cross-platform GitHub Actions CI workflow and full batch/retention documentation.
+
 ## 1.2.0 — Incremental backups, restoration and manifests
 
 - Added `--incremental` persistent mirror caching, `--cache-dir`, per-repository locking, pruning and remote HEAD refresh. Every backup is still a self-contained snapshot.

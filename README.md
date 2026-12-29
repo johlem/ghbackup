@@ -6,10 +6,10 @@
 
 ![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/pip%20dependencies-none-22a06b)
-![Version](https://img.shields.io/badge/version-1.2.0-5865f2)
+![Version](https://img.shields.io/badge/version-1.3.0-5865f2)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
-[Quick start](#quick-start) · [Incremental backups](#incremental-backups) · [Restore](#restore-a-backup) · [Manifests](#backup-manifests) · [CLI reference](#command-line-reference)
+[Quick start](#quick-start) · [Incremental backups](#incremental-backups) · [Batch backups](#batch-backups) · [Retention](#retention-policies) · [Restore](#restore-a-backup) · [Manifests](#backup-manifests) · [CLI reference](#command-line-reference)
 
 </div>
 
@@ -23,6 +23,9 @@
 
 - Mirror clone of accessible Git references, including branches, tags and custom refs.
 - Optional persistent mirror for network-efficient incremental fetches; independent ZIPs on every successful run.
+- Batch backups from repeated repository selectors, UTF-8 repository lists, and paginated GitHub organization discovery.
+- Verified, per-repository retention by count or age, with dry-run preview and no implicit deletion of unrelated archives.
+- GitHub Actions CI matrix for Linux, macOS and Windows.
 - Default-branch working tree plus the `.git` directory, or bare mirror with `--bare`.
 - Public/private repositories via HTTPS or SSH using configured Git credentials.
 - Versioned JSON manifest in every new archive, including Git refs, HEAD and per-file SHA-256 hashes.
@@ -58,7 +61,7 @@ On Windows, use `py -3` if needed:
 py -3 ghbackup.py owner/repository C:\Backups
 ```
 
-A destination directory is created if needed. Generated ZIP names use UTC: `owner_repository_YYYY-MM-DD_HHMMSSZ.zip`. An explicit `.zip` filename is also accepted. Existing archives are never overwritten.
+A destination directory is created if needed. Generated ZIP names use UTC: `owner_repository_YYYY-MM-DD_HHMMSSZ.zip` (a numeric suffix is added for same-second collisions). An explicit `.zip` filename is also accepted. Existing archives are never overwritten.
 
 ### Interactive mode
 
@@ -131,12 +134,56 @@ The local cache is cloned using `--mirror --no-local` into a temporary independe
 - Use a trusted, access-restricted cache directory. Newly created cache directories use private permissions on POSIX; pre-existing directories and non-POSIX ACLs are your responsibility.
 - Git fetch and the remote HEAD query are not a transactional GitHub-wide snapshot. If the default branch changes during fetch, ghbackup may ask you to retry.
 
+## Batch backups
+
+Back up multiple repositories with one command:
+
+```bash
+python3 ghbackup.py batch ~/backups --repo owner/project-a \
+  --repo owner/project-b --incremental --bare
+```
+
+Or combine repository lists and organization discovery:
+
+```bash
+python3 ghbackup.py batch ~/backups \
+  --repo-file repos.txt --organization my-org \
+  --incremental --manifest-sidecar --no-prompt
+```
+
+Organization discovery lists repositories accessible to `GH_TOKEN` or `GITHUB_TOKEN` (public only without a token). Git authentication is independently configured. Forks and archived repositories are included unless excluded with the flags below. The batch validates and deduplicates all inputs before running, uses one directory per repository and produces a JSON result report. It continues on individual failures by default and exits nonzero if any fail; use `--fail-fast` to stop. The `--dry-run` switch previews repository selection and output directories without writing backups.
+
+See [Batch backups and retention](docs/batch-retention.md) for full API authentication, pagination, output layout and reporting details.
+
+## Retention policies
+
+After a successful automatically named backup, keep the newest eligible snapshots or remove old ones:
+
+```bash
+python3 ghbackup.py owner/repository ~/backups \
+  --incremental --keep 7 --retention-days 30
+```
+
+A candidate outside either limit can be removed; the newest verified snapshot per repository and current backup are always protected. Add `--retention-dry-run` to preview deletions while still running a backup. Batch backups apply retention separately per successful repository.
+
+Use standalone pruning to inspect saved backups before deleting anything. Dry-run is the default:
+
+```bash
+python3 ghbackup.py prune ~/backups --keep 7
+python3 ghbackup.py prune ~/backups --keep 7 --apply
+# For batch roots:
+python3 ghbackup.py prune ~/backups --batch --retention-days 30
+```
+
+Only automatically named v1.3+ archives explicitly marked as managed, whose manifest and ZIP contents verify and whose recorded Git check passed, are eligible. Earlier versions, explicit filenames, symlinks, corrupt files and mismatched sidecars are not deleted or counted toward policy limits. A matching sidecar is deleted alongside its ZIP. Retention is local, permanent deletion — review a dry run first. See the [retention safety rules](docs/batch-retention.md#5-retention-safeguards).
+
 ## Backup manifests
 
 Every new archive contains `ghbackup-manifest.json` at its top level, beside the repository directory. It records:
 
 - Schema version, tool version, sanitized source, repository name, UTC timestamps and mode.
 - Whether an incremental mirror was reused and whether Git checks ran.
+- Retention management marker and exact managed filename (v1.3+).
 - HEAD ref and commit, plus all mirrored ref names and object IDs.
 - The complete file/symlink inventory, uncompressed sizes, modes, per-entry SHA-256 checksums, and aggregate counts.
 
@@ -244,6 +291,8 @@ ghbackup.py [backup] [repo] [dest] [options]
 ghbackup.py restore ARCHIVE DESTINATION [--sha256 DIGEST] [--allow-legacy] [--skip-git-check] [--quiet]
 ghbackup.py verify ARCHIVE [--sha256 DIGEST] [--allow-legacy] [--quiet]
 ghbackup.py manifest ARCHIVE [--sha256 DIGEST] [--quiet]
+ghbackup.py batch DESTINATION [--repo REPO | --repo-file FILE | --organization ORG] [backup options]
+ghbackup.py prune DIRECTORY [--keep N] [--retention-days DAYS] [--repo REPO] [--batch] [--apply]
 ```
 
 ### Backup arguments
@@ -255,6 +304,9 @@ ghbackup.py manifest ARCHIVE [--sha256 DIGEST] [--quiet]
 | `--incremental` | Initialize or reuse a persistent mirror for network-efficient backups. |
 | `--cache-dir DIR` | Override the mirror cache directory; requires `--incremental`. |
 | `--manifest-sidecar` | Publish an additional `.zip.manifest.json` with final ZIP SHA-256 and size. |
+| `--keep N` | After successful managed backup, retain latest N eligible snapshots per repository. |
+| `--retention-days DAYS` | After successful managed backup, expire eligible archives older than DAYS, protecting the newest. |
+| `--retention-dry-run` | Preview automatic retention; still create the backup. |
 | `--ssh` | Force SSH authentication. |
 | `--bare` | Archive only the bare Git mirror, without a working tree. |
 | `--store` | Create ZIP without compression. |
@@ -264,6 +316,32 @@ ghbackup.py manifest ARCHIVE [--sha256 DIGEST] [--quiet]
 | `--no-prompt` | Disable Git terminal credential prompts; both positional arguments are required. SSH agents/helpers can still behave independently. |
 | `--version` | Show the version. |
 | `-h`, `--help` | Print usage. |
+
+### Batch arguments (in addition to backup options)
+
+| Argument | Description |
+| --- | --- |
+| `DESTINATION` | Batch root; per-repository subdirectories are created beneath it. |
+| `--repo REPO` | Explicit repository or GitHub URL (repeatable). |
+| `--repo-file FILE` | UTF-8 list, one repo per line (repeatable). |
+| `--organization ORG`, `--org ORG` | Discover an organization's accessible repositories (repeatable). |
+| `--exclude-forks` | Exclude organization-discovered forks only. |
+| `--exclude-archived` | Exclude organization-discovered archived repositories only. |
+| `--fail-fast` | Stop processing after the first failed repository. |
+| `--dry-run` | List selected repositories without creating backups (discovery still uses the API). |
+
+### Prune arguments
+
+| Argument | Description |
+| --- | --- |
+| `DIRECTORY` | Directory containing managed snapshots. |
+| `--keep N` | Retain newest N verified eligible snapshots per repository. |
+| `--retention-days DAYS` | Expire eligible snapshots older than DAYS. |
+| `--repo REPO` | Restrict to a repository in a shared directory. |
+| `--batch` | Scan immediate batch repository subdirectories instead of the flat directory. |
+| `--apply` | Actually delete; default is dry run. |
+
+Prune requires at least one positively valued policy. Count and age rules use OR semantics, while the newest verified snapshot is always retained.
 
 ### Restore, verify and manifest arguments
 
@@ -313,7 +391,7 @@ Archives, manifests and mirror caches may contain secrets or confidential files 
 
 ## Automation
 
-Run with `--no-prompt` and configured credentials. Successful backup, verify and restore commands write an absolute result path to stdout; messages and checksums are emitted on stderr. The manifest command writes JSON to stdout. Exit status zero means success; errors return nonzero (interrupts return 130, invalid CLI usage typically 2).
+Run with `--no-prompt` and configured credentials. Successful backup, verify and restore commands write an absolute result path to stdout; messages and checksums are emitted on stderr. The manifest, batch and prune commands write JSON to stdout. Batch and prune exit nonzero if any repository or policy execution fails. Exit status zero means success; errors return nonzero (interrupts return 130, invalid CLI usage typically 2).
 
 Example POSIX wrapper:
 
@@ -325,7 +403,21 @@ python3 /opt/ghbackup/ghbackup.py owner/repository /srv/backups \
   --bare --manifest-sidecar --sha256 --quiet --no-prompt
 ```
 
-Run from cron or another scheduler, with a restricted log destination. Ensure the scheduler has access to Git, credential helpers and a trusted cache. Prevent overlapping jobs targeting the same output path; the mirror lock protects one repository cache, not unrelated output paths. Built-in scheduling and retention are not implemented yet.
+Run from cron or another scheduler, with a restricted log destination. Ensure the scheduler has access to Git, credential helpers and a trusted cache. Prevent overlapping jobs targeting the same output path; the mirror lock protects one repository cache, not unrelated output paths. Retention is built in via `--keep` and `--retention-days`. Scheduling remains external (cron, systemd timer or another scheduler).
+
+### GitHub Actions CI
+
+The [CI workflow](.github/workflows/ci.yml) runs on pushes to `main`, pull requests and manual dispatch, using read-only content permissions. It compiles Python files, runs all offline unit and integration tests, and checks command help. The planned matrix:
+
+| Runner | Python |
+| --- | --- |
+| Ubuntu 22.04 | 3.8 |
+| Ubuntu latest | 3.12 |
+| Ubuntu latest | 3.14 |
+| Windows latest | 3.12 |
+| macOS latest | 3.12 |
+
+No real repository backup, retention operation on user files or GitHub API token is involved in CI. Tests create isolated local fixtures and mock API responses. See the [Actions page](https://github.com/johlem/ghbackup/actions) for actual run results. The workflow is not a scheduled backup service.
 
 ## Troubleshooting
 
@@ -344,6 +436,9 @@ Run from cron or another scheduler, with a restricted log destination. Ensure th
 | Manifest hash/ref mismatch | Do not restore or trust the archive; use a previously verified snapshot. |
 | Non-portable names or escaping symlink | Use a bare backup where practical, and inspect/recover tracked files safely. |
 | Restore destination exists | Choose a new directory; ghbackup does not merge or overwrite restores. |
+| Organization listing failed | Check API token, permissions, SSO authorization, organization name and rate limits. Git cloning uses separate credentials. |
+| Backup directory locked | Wait for the active managed backup or prune job; remove a stale retention lock only if no job is running. |
+| Retention skipped an archive | Check management fields, naming, Git-check status, manifest/CRC and matching sidecar; older and manually named ZIPs are never auto-deleted. |
 
 ## Development and testing
 
@@ -351,16 +446,16 @@ The project remains a single script with standard library dependencies only. Tes
 
 ```bash
 python3 -m unittest -v
-python3 -m py_compile ghbackup.py test_ghbackup.py test_features.py
+python3 -m py_compile ghbackup.py test_ghbackup.py test_features.py test_batch_retention.py
 ```
 
 The original seven regression tests are supplemented by twelve feature tests covering incremental pruning and changed default branch, standalone recovery without cache/source, empty-to-populated increments, mirror locking/fetch failure, sidecars and ZIP hashes, manifest tampering and ref mismatch, legacy recovery, unsafe archive paths, duplicate manifests, symlink chains and destination overwrite protection.
 
-All 19 tests passed on Linux with Python 3.12. Python 3.8 syntax is checked separately; older interpreters, Windows/macOS and live GitHub authentication have not been tested end-to-end.
+Fifteen additional tests cover paginated organization discovery, token-safe API errors, input deduplication, batch failure behavior, managed retention across repositories, dry runs, age limits, sidecar handling, corrupt archives and symlink protection. All 34 tests passed locally on Linux with Python 3.12. Python 3.8 syntax is checked separately; the CI matrix tests additional interpreters and platforms when Actions runs. Live GitHub authentication and organization visibility are not covered by offline tests.
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for multi-repository support, retention, Git LFS, submodules, encryption and GitHub metadata export. See [CHANGELOG.md](CHANGELOG.md) for version history.
+See [ROADMAP.md](ROADMAP.md) for scheduling, Git LFS, submodules, encryption and GitHub metadata export. See [CHANGELOG.md](CHANGELOG.md) for version history.
 
 ## License
 
